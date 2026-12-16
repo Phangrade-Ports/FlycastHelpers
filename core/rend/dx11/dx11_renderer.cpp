@@ -180,6 +180,7 @@ void DX11Renderer::Term()
 	os_VideoRoutingTermDX();
 #endif
 	n2Helper.term();
+	channelDump.reset();
 	vtxConstants.reset();
 	pxlConstants.reset();
 	fbTex.reset();
@@ -258,6 +259,7 @@ void DX11Renderer::resize(int w, int h)
 {
 	if (width == (u32)w && height == (u32)h)
 		return;
+	channelDump.reset();
 	width = w;
 	height = h;
 
@@ -629,7 +631,7 @@ TileClipping DX11Renderer::setTileClip(u32 tileclip, Rect& clip_rect)
 }
 
 template <u32 Type, bool SortingEnabled>
-void DX11Renderer::setRenderState(const PolyParam *gp)
+void DX11Renderer::setRenderState(const PolyParam *gp, bool tap)
 {
 	PixelPolyConstants constants;
 	if (gp->pcw.Texture && gp->tsp.FilterMode > 1 && Type != ListType_Punch_Through && gp->tcw.MipMapped == 1)
@@ -674,7 +676,7 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 			gp->pcw.Gouraud,
 			Type == ListType_Punch_Through,
 			clipmode == TileClipping::Inside,
-			dithering);
+			dithering, tap);
 	deviceContext->PSSetShader(pixelShader, nullptr, 0);
 
 	if (gpuPalette != 0)
@@ -717,7 +719,8 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 	}
 
 	// Apparently punch-through polys support blending, or at least some combinations
-	deviceContext->OMSetBlendState(blendStates.getState(true, gp->tsp.SrcInstr, gp->tsp.DstInstr), nullptr, 0xffffffff);
+	deviceContext->OMSetBlendState(tap ? blendStates.getState(false)
+			: blendStates.getState(true, gp->tsp.SrcInstr, gp->tsp.DstInstr), nullptr, 0xffffffff);
 
 	setCullMode(gp->isp.CullMode);
 
@@ -748,26 +751,25 @@ void DX11Renderer::setRenderState(const PolyParam *gp)
 }
 
 template <u32 Type, bool SortingEnabled>
-void DX11Renderer::drawList(const std::vector<PolyParam>& gply, int first, int count)
+void DX11Renderer::drawList(const std::vector<PolyParam>& gply, int first, int count, bool tap)
 {
 	if (count == 0)
 		return;
 	deviceContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-	const PolyParam* params = &gply[first];
-
-	while (count-- > 0)
+	for (const PolyParam *params = &gply[first]; count-- > 0; ++params)
 	{
 		if (params->count > 2)
 		{
 			if ((Type == ListType_Opaque || (Type == ListType_Translucent && !SortingEnabled)) && params->isp.DepthMode == 0)
 			{
 				// depthFunc = never
-				params++;
 				continue;
 			}
-			setRenderState<Type, SortingEnabled>(params);
+			setRenderState<Type, SortingEnabled>(params, tap);
 			deviceContext->DrawIndexed(params->count, params->first, 0);
+			if (tap)
+				continue;
 			++passDraws;
 			const research::PvrDrawPass drawPass =
 					params->researchPrimitiveKind == research::PvrPrimitiveKind::Background
@@ -781,12 +783,10 @@ void DX11Renderer::drawList(const std::vector<PolyParam>& gply, int first, int c
 					research::PvrDrawBackend::DirectX11, drawPass,
 					params->first, params->count, true, sh4_sched_now64());
 		}
-
-		params++;
 	}
 }
 
-void DX11Renderer::drawSorted(int first, int count, bool multipass)
+void DX11Renderer::drawSorted(int first, int count, bool multipass, bool tap)
 {
 	if (count == 0)
 		return;
@@ -797,8 +797,10 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 		const PolyParam* params = &rendContext->global_param_tr[rendContext->sortedTriangles[p].polyIndex];
 		const auto& primitiveGenerations =
 				rendContext->sortedTriangles[p].researchPrimitiveGenerations;
-		setRenderState<ListType_Translucent, true>(params);
+		setRenderState<ListType_Translucent, true>(params, tap);
 		deviceContext->DrawIndexed(rendContext->sortedTriangles[p].count, rendContext->sortedTriangles[p].first, 0);
+		if (tap)
+			continue;
 		++passDraws;
 		research::observePvrDrawConsumed(rendContext->researchRenderGeneration,
 				primitiveGenerations.empty()
@@ -809,7 +811,7 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 				rendContext->sortedTriangles[p].first,
 				rendContext->sortedTriangles[p].count, true, sh4_sched_now64());
 	}
-	if (multipass && config::TranslucentPolygonDepthMask)
+	if (!tap && multipass && config::TranslucentPolygonDepthMask)
 	{
 		// Write to the depth buffer now. The next render pass might need it. (Cosmic Smash)
 		deviceContext->OMSetBlendState(blendStates.getState(false, 0, 0, true), nullptr, 0xffffffff);
@@ -1000,6 +1002,52 @@ void DX11Renderer::dumpPass(const char *list, unsigned pass)
 			rendContext->isRTT, w, h, std::move(rgb));
 }
 
+template <typename Draw>
+void DX11Renderer::dumpChannels(const char *list, unsigned frame, const Draw& draw)
+{
+	static constexpr const char *names[] = { "isolated", "tex", "base_col", "offset_col", "fog", "alpha" };
+	if (!channelDump || channelDump->frame != frame)
+	{
+		channelDump = std::make_unique<ChannelDump>();
+		channelDump->frame = frame;
+		createDepthTexAndView(channelDump->depth, channelDump->depthView, width, height);
+		D3D11_BUFFER_DESC desc{};
+		desc.ByteWidth = 16;
+		desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		if (!channelDump->depthView || FAILED(device->CreateBuffer(&desc, nullptr, &channelDump->mode.get())))
+			throw RendererException("QA channel depth or mode buffer creation failed");
+	}
+	auto& dump = *channelDump;
+	deviceContext->PSSetConstantBuffers(2, 1, &dump.mode.get());
+	for (unsigned i = 0; i < std::size(names); ++i)
+	{
+		// A list may span multiple regions or TA submissions in the same vblank.
+		// The target factory clears to transparent black on first use only.
+		auto& target = dump.targets[std::string(list) + "_" + names[i]];
+		if (!target.view)
+		{
+			createTexAndRenderTarget(target.texture, target.view, width, height);
+			if (!target.view)
+				throw RendererException("QA channel target creation failed");
+		}
+		// Start every mode with the real pass-entry depth/stencil. Allow the
+		// original per-draw depth writes on this private copy only.
+		deviceContext->CopyResource(dump.depth, depthTex);
+		deviceContext->OMSetRenderTargets(1, &target.view.get(), dump.depthView);
+		const UINT mode[4] = { i + 1 };
+		deviceContext->UpdateSubresource(dump.mode, 0, nullptr, mode, 0, 0);
+		draw(true);
+		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
+		int w, h;
+		std::vector<u8> rgb;
+		if (!readTarget(target.texture, rgb, w, h))
+			throw RendererException("QA channel readback failed");
+		qa::channelImage(list, names[i], w, h, rgb);
+	}
+	ID3D11Buffer *none = nullptr;
+	deviceContext->PSSetConstantBuffers(2, 1, &none);
+}
+
 void DX11Renderer::drawStrips()
 {
 	RenderPass previous_pass {};
@@ -1013,27 +1061,31 @@ void DX11Renderer::drawStrips()
         DEBUG_LOG(RENDERER, "Render pass %d OP %d PT %d TR %d MV %d autosort %d", render_pass + 1,
         		op_count, pt_count, tr_count, mvo_count, current_pass.autosort);
 
-		drawList<ListType_Opaque, false>(rendContext->global_param_op, previous_pass.op_count, op_count);
-		dumpPass("opaque", render_pass);
-
-		drawList<ListType_Punch_Through, false>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
-		dumpPass("punch_through", render_pass);
+		auto drawPass = [&](const char *list, auto draw) {
+			if (unsigned frame = rendContext->isRTT ? 0 : qa::channelFrame(list))
+				dumpChannels(list, frame, draw);
+			draw(false);
+			dumpPass(list, render_pass);
+		};
+		drawPass("opaque", [&](bool tap) {
+			drawList<ListType_Opaque, false>(rendContext->global_param_op, previous_pass.op_count, op_count, tap);
+		});
+		drawPass("punch_through", [&](bool tap) {
+			drawList<ListType_Punch_Through, false>(rendContext->global_param_pt, previous_pass.pt_count, pt_count, tap);
+		});
 
 		drawModVols(previous_pass.mvo_count, mvo_count);
 		dumpPass("modvol", render_pass);
 
-		if (current_pass.autosort)
-		{
-			if (!config::PerStripSorting)
-				drawSorted(previous_pass.sorted_tr_count, current_pass.sorted_tr_count - previous_pass.sorted_tr_count, render_pass < (int)rendContext->render_passes.size() - 1);
+		drawPass("translucent", [&](bool tap) {
+			if (!current_pass.autosort)
+				drawList<ListType_Translucent, false>(rendContext->global_param_tr, previous_pass.tr_count, tr_count, tap);
+			else if (config::PerStripSorting)
+				drawList<ListType_Translucent, true>(rendContext->global_param_tr, previous_pass.tr_count, tr_count, tap);
 			else
-				drawList<ListType_Translucent, true>(rendContext->global_param_tr, previous_pass.tr_count, tr_count);
-		}
-		else
-		{
-			drawList<ListType_Translucent, false>(rendContext->global_param_tr, previous_pass.tr_count, tr_count);
-		}
-		dumpPass("translucent", render_pass);
+				drawSorted(previous_pass.sorted_tr_count, current_pass.sorted_tr_count - previous_pass.sorted_tr_count,
+						render_pass < (int)rendContext->render_passes.size() - 1, tap);
+		});
 		previous_pass = current_pass;
     }
 }

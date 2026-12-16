@@ -55,6 +55,8 @@ struct Range {
 
 struct Options {
 	std::filesystem::path dir, input, loadState, snapshot;
+	std::filesystem::path channelDir;
+	std::set<std::string> channelLists;
 	std::set<std::string> kinds;
 	uint32_t stop = 0, seed = 946684800, regsEvery = 0;
 	bool enabled = false, paused = false;
@@ -65,6 +67,23 @@ struct Options {
 	bool explicitPasses = false;
 
 	bool has(const char *kind) const { return kinds.count(kind) != 0; }
+
+	void parseChannels(std::string names)
+	{
+		const std::set<std::string> valid{"opaque","punch_through","translucent"};
+		if (names == "all") {
+			channelLists = valid;
+			return;
+		}
+		for (;;) {
+			auto comma = names.find(',');
+			auto name = names.substr(0, comma);
+			if (!valid.count(name)) throw std::invalid_argument("Unknown QA channel pass " + name);
+			channelLists.insert(name);
+			if (comma == std::string::npos) break;
+			names.erase(0, comma + 1);
+		}
+	}
 
 	void parse(int& argc, char **argv)
 	{
@@ -97,6 +116,8 @@ struct Options {
 			else if (key == "--qa-load-snapshot") snapshot = std::filesystem::u8path(v);
 			else if (key == "--qa-save-state-vblanks") saves.parse(v);
 			else if (key == "--qa-pass-dump-frame") { passes.parse(v); explicitPasses = true; }
+			else if (key == "--qa-channel-dump") parseChannels(v);
+			else if (key == "--qa-channel-dir") channelDir = std::filesystem::u8path(v);
 			else if (key == "--qa-step-frames") {
 				if (!(steps = number(v))) throw std::invalid_argument("Expected a positive frame count");
 			}
@@ -110,6 +131,12 @@ struct Options {
 		if (!enabled) return;
 		argc = next;
 		argv[next] = nullptr;
+		if (!channelLists.empty()) {
+			if (!explicitPasses || channelDir.empty())
+				throw std::invalid_argument("--qa-channel-dump requires --qa-pass-dump-frame and --qa-channel-dir");
+			channelDir = std::filesystem::absolute(channelDir);
+			if (dir.empty()) dir = channelDir / "replay";
+		}
 		if (dir.empty() || seed > UINT32_MAX - 631152000u)
 			throw std::invalid_argument("Expected --qa-export-dir and a representable RTC seed");
 		if (!snapshot.empty() && (saves.every || !saves.spans.empty()))

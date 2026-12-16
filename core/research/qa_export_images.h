@@ -24,6 +24,21 @@ inline void writePng(const std::filesystem::path& path, unsigned w, unsigned h, 
 	png.close();
 }
 
+inline void writeChannelPng(const std::filesystem::path& path, unsigned w, unsigned h, const std::vector<u8>& rgb)
+{
+	// GPU packs render at 640x480. Sample other framebuffer sizes without blending adjacent taps.
+	if (w == 640 && h == 480)
+		return writePng(path,w,h,rgb);
+	check(w && h && rgb.size() == size_t(w)*h*3, "Invalid QA channel image");
+	std::vector<u8> scaled(640*480*3);
+	for (unsigned y = 0; y < 480; ++y)
+		for (unsigned x = 0; x < 640; ++x) {
+			auto src = (2*y+1)*h/960*w + (2*x+1)*w/1280;
+			memcpy(&scaled[(y*640+x)*3],&rgb[src*3],3);
+		}
+	writePng(path,640,480,scaled);
+}
+
 inline void screenshot(const std::filesystem::path& dir, unsigned vb)
 {
 	int w = 0, h = 0;

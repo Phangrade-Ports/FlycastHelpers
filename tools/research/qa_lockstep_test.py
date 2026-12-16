@@ -36,13 +36,13 @@ def check_strip(path, doubled=False):
         assert rgb[y * 1920 : (y + 1) * 1920] == expected, (path, y)
 
 
-def make_snapshot(path, video=()):
+def make_snapshot(path, video=(), translucent=False):
     def words(*values):
         return struct.pack(f"<{len(values)}I", *values)
 
-    def point(x, y, end=False):
+    def point(x, y, end=False, z=0.5, color=0xFFFF0000):
         return struct.pack(
-            "<I3f4I", 0xF0000000 if end else 0xE0000000, x, y, 0.5, 0, 0, 0xFFFF0000, 0
+            "<I3f4I", 0xF0000000 if end else 0xE0000000, x, y, z, 0, 0, color, 0
         )
 
     regs = (
@@ -59,13 +59,22 @@ def make_snapshot(path, video=()):
         + point(624, 480, True)
         + bytes(32)
     )
+    # Half-alpha blue behind the strip, in front of the background. GEQUAL
+    # should leave a black hole in every isolated translucent channel.
+    tr = b""
+    if translucent:
+        tr = words(0x82840002, 0xC0000000, 0x94900000, 0, 0, 0, 0, 0)
+        for x, y in ((0, 0), (640, 0), (0, 480), (640, 480)):
+            tr += point(x, y, bool(x and y), 0.25, 0x800000FF)
+        tr += bytes(32)
     fifo = (
         b"DCTA"
         + words(2, 43, 1)
         + regs
         + bytes(4100)
-        + words(0, 1, len(ta), 0, 0, 0, 0)
+        + words(0, 1, len(ta), 0, len(tr), 0, 0)
         + ta
+        + tr
     )
     meta = json.dumps(
         {
@@ -120,6 +129,33 @@ def make_snapshot(path, video=()):
     )
     data += hashlib.sha256(data).digest()
     path.write_bytes(data)
+
+
+def check_channels(invoke, root, snap, pack):
+    make_snapshot(snap, translucent=True)
+    plain = invoke("plain", *pack)
+    folder = root / "channels"
+    tapped = invoke("tapped", *pack, "--qa-channel-dump", "all", "--qa-channel-dir", str(folder))
+    for path in plain.rglob("*"):
+        rel = path.relative_to(plain)
+        if path.is_file() and not rel.parts[0].startswith(".state-"):
+            assert (tapped / rel).read_bytes() == path.read_bytes(), rel
+    for i in (1, 2):
+        frame = folder / f"frame_{i:06}"
+        assert len(list(frame.glob("*.png"))) == 18
+        check_strip(frame / "pass_opaque_isolated.png")
+        for name, value in {
+            "isolated": (0, 0, 255), "base_col": (0, 0, 255), "tex": (255, 255, 255),
+            "alpha": (128, 128, 128), "offset_col": (0, 0, 0), "fog": (0, 0, 0),
+        }.items():
+            with Image.open(frame / f"pass_punch_through_{name}.png") as image:
+                assert image.getbbox() is None
+            with Image.open(frame / f"pass_translucent_{name}.png") as image:
+                assert image.mode == "RGB" and image.size == (640, 480)
+                for y in range(480):
+                    x = 16 + y
+                    assert image.getpixel((x, y)) == (0, 0, 0), (name, x, y)
+                    assert image.getpixel((x + 128, y)) == value, (name, x, y)
 
 
 def control(cmd, root):
@@ -242,6 +278,7 @@ def run(cmd, root):
     make_snapshot(snap)
     legacy = invoke("legacy", *pack)
     check_strip(legacy / "frames/frame_000001.png")
+    check_channels(invoke, root, snap, pack)
     with snap.open("r+b") as f:
         f.seek(24)
         f.write(b"\xff")
@@ -291,5 +328,5 @@ if __name__ == "__main__":
             Path(tmp),
         )
     print(
-        "PASS GPU pack replay, checksum rejection, paused controls and state round trip"
+        "PASS GPU pack replay, channel dumps, checksum rejection, paused controls and state round trip"
     )

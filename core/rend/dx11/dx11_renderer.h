@@ -28,6 +28,7 @@
 #include "dx11_shaders.h"
 #include "dx11_renderstate.h"
 #include "dx11_naomi2.h"
+#include <unordered_map>
 #ifndef LIBRETRO
 #include "dx11_driver.h"
 #endif
@@ -140,12 +141,26 @@ private:
 	void drawStrips();
 	bool readTarget(ID3D11Texture2D *texture, std::vector<u8>& data, int& w, int& h);
 	void dumpPass(const char *list, unsigned pass = 0);
+	struct ChannelDump {
+		struct Target {
+			ComPtr<ID3D11Texture2D> texture;
+			ComPtr<ID3D11RenderTargetView> view;
+		};
+		unsigned frame = 0;
+		ComPtr<ID3D11Texture2D> depth;
+		ComPtr<ID3D11DepthStencilView> depthView;
+		ComPtr<ID3D11Buffer> mode;
+		std::unordered_map<std::string, Target> targets;
+	};
+	std::unique_ptr<ChannelDump> channelDump;
+	template <typename Draw>
+	void dumpChannels(const char *list, unsigned frame, const Draw& draw);
 	unsigned passDraws = 0;
 	template <u32 Type, bool SortingEnabled>
-	void drawList(const std::vector<PolyParam>& gply, int first, int count);
+	void drawList(const std::vector<PolyParam>& gply, int first, int count, bool tap);
 	template <u32 Type, bool SortingEnabled>
-	void setRenderState(const PolyParam *gp);
-	void drawSorted(int first, int count, bool multipass);
+	void setRenderState(const PolyParam *gp, bool tap);
+	void drawSorted(int first, int count, bool multipass, bool tap);
 	void drawModVols(int first, int count);
 
 	u32 vertexBufferSize = 0;

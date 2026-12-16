@@ -228,6 +228,23 @@ bool dumpingPasses()
 	return headless() && !done && !error && opt.passes.contains(vb+1);
 }
 
+unsigned channelFrame(const char *list)
+{
+	return !opt.channelLists.empty() && dumpingPasses() && opt.channelLists.count(list) ? vb+1 : 0;
+}
+
+void channelImage(const char *list, const char *channel, unsigned w, unsigned h, const std::vector<u8>& rgb)
+{
+	try {
+		auto dir = opt.channelDir;
+		const auto& spans = opt.passes.spans;
+		if (opt.passes.every || spans.size() != 1 || spans.front().first != spans.front().second)
+			dir /= numbered("frame_",vb+1);
+		fs::create_directories(dir);
+		writeChannelPng(dir / (std::string("pass_") + list + "_" + channel + ".png"),w,h,rgb);
+	} catch (...) { error = std::current_exception(); }
+}
+
 void passImage(const char *list, unsigned pass, unsigned draws, unsigned addr, bool rtt,
 		unsigned w, unsigned h, std::vector<unsigned char> rgb)
 {

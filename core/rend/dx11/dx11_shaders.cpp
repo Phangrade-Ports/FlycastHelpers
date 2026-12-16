@@ -214,7 +214,19 @@ float4 palettePixelBilinear(Texture2D tex, sampler texSampler, float2 coords)
 
 )";
 
-const char * const PixelShader = R"(
+// Only splice in the tap code for diagnostic draws. The shader disk cache
+// hashes the entire source (even disabled HLSL preprocessor branches).
+static std::string makePixelShader(bool tap)
+{
+	std::string source;
+	if (tap)
+		source += R"(
+cbuffer qaChannelBuffer : register(b2)
+{
+	uint qa_chan_mode;
+};
+)";
+	source += R"(
 
 cbuffer constantBuffer : register(b0)
 {
@@ -269,7 +281,23 @@ PSO main(in Pixel inpix)
 			specular /= inpix.uv.w;
 		#endif
 	#endif
-	#if pp_UseAlpha == 0
+)";
+	if (tap)
+		source += R"(
+	float3 qa_base = color.rgb;
+	float3 qa_tex = float3(1, 1, 1);
+	float3 qa_offset = inpix.spec.rgb;
+	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+		qa_offset /= inpix.uv.w;
+	#endif
+	float fog_factor = 0.0f;
+	#if pp_FogCtrl == 0 || pp_FogCtrl == 3
+		fog_factor = fog_mode2(inpix.uv.w);
+	#elif pp_FogCtrl == 1 && pp_Offset == 1 && pp_BumpMap == 0
+		fog_factor = specular.a;
+	#endif
+)";
+	source += R"(	#if pp_UseAlpha == 0
 		color.a = 1.0f;
 	#endif
 	#if pp_FogCtrl == 3
@@ -287,7 +315,10 @@ PSO main(in Pixel inpix)
 			float4 texcol = palettePixel(texture0, sampler0, uv);
 		#else
 			float4 texcol = palettePixelBilinear(texture0, sampler0, uv);
-		#endif
+		#endif)";
+	if (tap)
+		source += "\n\t\tqa_tex = texcol.rgb;";
+	source += R"(
 		
 		#if pp_BumpMap == 1
 			float s = PI / 2.0f * (texcol.a * 15.0f * 16.0f + texcol.r * 15.0f) / 255.0f;
@@ -358,7 +389,18 @@ PSO main(in Pixel inpix)
 #endif
 	pso.z = log2(1.0f + max(w, -0.999999f)) / 34.0f;
 	pso.col = color;
-
+)";
+	if (tap)
+		source += R"(
+	// Keep alpha testing, clipping and depth identical for every output.
+	// Modes 0 (normal) and 1 (isolated) both retain the final shaded RGB.
+	if (qa_chan_mode == 2) pso.col.rgb = qa_tex;
+	if (qa_chan_mode == 3) pso.col.rgb = qa_base;
+	if (qa_chan_mode == 4) pso.col.rgb = qa_offset;
+	if (qa_chan_mode == 5) pso.col.rgb = fog_factor.xxx;
+	if (qa_chan_mode == 6) pso.col.rgb = color.aaa;
+)";
+	source += R"(
 	return pso;
 }
 
@@ -382,6 +424,19 @@ PSO modifierVolume(in MVPixel inpix)
 	return pso;
 }
 )";
+
+	return source;
+}
+
+static const char *pixelShaderSource(bool tap = false)
+{
+	if (tap) {
+		static const std::string channels = makePixelShader(true);
+		return channels.c_str();
+	}
+	static const std::string normal = makePixelShader(false);
+	return normal.c_str();
+}
 
 const char * const QuadVertexShader = R"(
 struct VertexIn
@@ -510,7 +565,7 @@ static D3D_SHADER_MACRO PixelMacros[]
 
 const ComPtr<ID3D11PixelShader>& DX11Shaders::getShader(bool pp_Texture, bool pp_UseAlpha, bool pp_IgnoreTexA, u32 pp_ShadInstr,
 		bool pp_Offset, u32 pp_FogCtrl, bool pp_BumpMap, bool fog_clamping,
-		bool trilinear, int palette, bool gouraud, bool alphaTest, bool clipInside, bool dithering)
+		bool trilinear, int palette, bool gouraud, bool alphaTest, bool clipInside, bool dithering, bool channelTap)
 {
 	bool divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
 	const u32 hash = (int)pp_Texture
@@ -527,7 +582,8 @@ const ComPtr<ID3D11PixelShader>& DX11Shaders::getShader(bool pp_Texture, bool pp
 			| (alphaTest << 14)
 			| (clipInside << 15)
 			| (divPosZ << 16)
-			| (dithering << 17);
+			| (dithering << 17)
+			| (channelTap << 18);
 	auto& shader = shaders[hash];
 	if (shader == nullptr)
 	{
@@ -549,7 +605,7 @@ const ComPtr<ID3D11PixelShader>& DX11Shaders::getShader(bool pp_Texture, bool pp
 		PixelMacros[MacroDivPosZ].Definition = MacroValues[divPosZ];
 		PixelMacros[MacroDithering].Definition = MacroValues[dithering];
 
-		shader = compilePS(PixelShader, "main", PixelMacros);
+		shader = compilePS(pixelShaderSource(channelTap), "main", PixelMacros);
 		verify(shader != nullptr);
 	}
 	return shader;
@@ -611,7 +667,7 @@ const ComPtr<ID3D11VertexShader>& DX11Shaders::getMVVertexShader(bool naomi2)
 const ComPtr<ID3D11PixelShader>& DX11Shaders::getModVolShader()
 {
 	if (!modVolShader)
-		modVolShader = compilePS(PixelShader, "modifierVolume", PixelMacros);
+		modVolShader = compilePS(pixelShaderSource(), "modifierVolume", PixelMacros);
 
 	return modVolShader;
 }

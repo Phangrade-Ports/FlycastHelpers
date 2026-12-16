@@ -53,6 +53,33 @@ an external recording. Recorded commands are fixed. The CPU and main RAM
 streams are disabled for GPU replay. Tier 1 machine snapshots are unsupported.
 Use native Flycast checkpoints for CPU stepping.
 
+### Isolated DX11 channels
+
+~~~text
+FlycastHelpers.exe --qa-headless --qa-load-snapshot scene.qasnap --qa-pass-dump-frame 1 --qa-channel-dump opaque,translucent --qa-channel-dir channels disc.cue
+~~~
+
+Select `opaque`, `punch_through`, `translucent` or `all`. For a single frame,
+each selected list writes six 640×480 RGB8 files directly in the channel
+directory. Multiple frame selections use one `frame_000001` style subdirectory
+per vblank. The regular exports go to `--qa-export-dir` or, when omitted,
+the `replay` subdirectory of the channel directory.
+
+Each tap starts on transparent black with a private copy of the depth and
+stencil at list entry. Draws retain their clipping, depth and alpha tests,
+with blending disabled. Regions and submissions in one vblank contribute to
+the same images. Empty lists produce black images. Held frames without a TA
+submission have no channels. Render-to-texture targets are excluded.
+
+| File suffix after `pass_<list>_` | RGB values |
+| --- | --- |
+| `isolated.png` | Final shaded color before blending |
+| `tex.png` | Sampled texture color, white for untextured pixels |
+| `base_col.png` | Interpolated vertex diffuse color |
+| `offset_col.png` | Interpolated vertex offset color |
+| `fog.png` | Fog factor as grayscale, black when disabled |
+| `alpha.png` | Final pixel alpha as grayscale |
+
 ## Loopback control
 
 Start with --qa-start-paused and --qa-control tcp:127.0.0.1:PORT.
