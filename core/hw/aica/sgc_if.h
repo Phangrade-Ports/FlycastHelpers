@@ -7,6 +7,7 @@ namespace aica::sgc
 {
 
 void AICA_Sample();
+void restoreQaVoices(const u8 *envelopes);
 
 void WriteChannelReg(u32 channel, u32 reg, int size);
 

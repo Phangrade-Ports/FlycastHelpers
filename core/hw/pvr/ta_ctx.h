@@ -338,6 +338,8 @@ struct TA_context
 	std::vector<research::PvrTaBlockProvenance> researchOldBlockProvenance;
 
 	TA_context *nextContext = nullptr;
+	// A frozen TA stream supplies region flags without a guest region array.
+	const RenderPass *replayPass = nullptr;
 	/*
 		Dreamcast games use up to 20k vtx, 30k idx, 1k (in total) parameters.
 		at 30 fps, thats 600kvtx (900 stripped)
@@ -399,6 +401,7 @@ struct TA_context
 		verify(tad.End() - tad.thd_root <= (ptrdiff_t)TA_DATA_SIZE);
 		tad.Clear();
 		nextContext = nullptr;
+		replayPass = nullptr;
 		rend.Clear();
 		researchBlockProvenance.clear();
 		researchOldBlockProvenance.clear();

@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "dx11_renderer.h"
+#include "research/qa_export_runtime.h"
 #include "dx11context.h"
 #include "hw/pvr/ta.h"
 #include "hw/pvr/pvr_mem.h"
@@ -25,6 +26,7 @@
 #include "hw/sh4/sh4_sched.h"
 
 #include <memory>
+#include <stb_image.h>
 
 void os_VideoRoutingTermDX();
 
@@ -481,6 +483,7 @@ bool DX11Renderer::Render()
 		resize(rendContext->framebufferWidth, rendContext->framebufferHeight);
 		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
 		deviceContext->ClearDepthStencilView(depthTexView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
+		dumpPass(nullptr);
 		if (rendContext->clearFramebuffer)
 		{
 			float colors[4];
@@ -501,7 +504,11 @@ bool DX11Renderer::Render()
 
 	setupPixelShaderConstants();
 
+	if (is_rtt)
+		dumpPass(nullptr);
+	dumpPass("bg_clear");
 	drawStrips();
+	dumpPass(is_rtt ? "rtt" : "present", (unsigned)rendContext->render_passes.size());
 
 	if (is_rtt)
 	{
@@ -761,6 +768,7 @@ void DX11Renderer::drawList(const std::vector<PolyParam>& gply, int first, int c
 			}
 			setRenderState<Type, SortingEnabled>(params);
 			deviceContext->DrawIndexed(params->count, params->first, 0);
+			++passDraws;
 			const research::PvrDrawPass drawPass =
 					params->researchPrimitiveKind == research::PvrPrimitiveKind::Background
 							? research::PvrDrawPass::Background
@@ -791,6 +799,7 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 				rendContext->sortedTriangles[p].researchPrimitiveGenerations;
 		setRenderState<ListType_Translucent, true>(params);
 		deviceContext->DrawIndexed(rendContext->sortedTriangles[p].count, rendContext->sortedTriangles[p].first, 0);
+		++passDraws;
 		research::observePvrDrawConsumed(rendContext->researchRenderGeneration,
 				primitiveGenerations.empty()
 						? std::vector<std::uint64_t> {params->researchPrimitiveGeneration}
@@ -837,6 +846,7 @@ void DX11Renderer::drawSorted(int first, int count, bool multipass)
 			{
 				setCullMode(params->isp.CullMode);
 				deviceContext->DrawIndexed(rendContext->sortedTriangles[p].count, rendContext->sortedTriangles[p].first, 0);
+				++passDraws;
 				research::observePvrDrawConsumed(
 						rendContext->researchRenderGeneration,
 						primitiveGenerations.empty()
@@ -911,6 +921,7 @@ void DX11Renderer::drawModVols(int first, int count)
 		{
 			setCullMode(param.isp.CullMode);
 			deviceContext->Draw(param.count * 3, param.first * 3);
+			++passDraws;
 			research::observePvrDrawConsumed(
 					rendContext->researchRenderGeneration,
 					{param.researchPrimitiveGeneration},
@@ -924,6 +935,7 @@ void DX11Renderer::drawModVols(int first, int count)
 			// Sum the area
 			deviceContext->OMSetDepthStencilState(depthStencilStates.getMVState(mv_mode == 1 ? DepthStencilStates::Inclusion : DepthStencilStates::Exclusion), 1);
 			deviceContext->Draw((param.first + param.count - mod_base) * 3, mod_base * 3);
+			++passDraws;
 			std::vector<std::uint64_t> owners;
 			for (int index = mod_base_param; index <= cmv; ++index)
 				if (params[index].researchPrimitiveGeneration != 0)
@@ -958,6 +970,7 @@ void DX11Renderer::drawModVols(int first, int count)
 	// Use the background poly as a quad
 	deviceContext->VSSetShader(shaders->getMVVertexShader(false), nullptr, 0);
 	deviceContext->DrawIndexed(4, 0, 0);
+	++passDraws;
 	std::vector<std::uint64_t> resolveOwners;
 	if (!rendContext->global_param_op.empty()
 			&& rendContext->global_param_op.front().researchPrimitiveGeneration != 0)
@@ -970,6 +983,21 @@ void DX11Renderer::drawModVols(int first, int count)
 			resolveOwners, research::PvrDrawBackend::DirectX11,
 			research::PvrDrawPass::ModifierResolve, 0, 4, true,
 			sh4_sched_now64());
+}
+
+void DX11Renderer::dumpPass(const char *list, unsigned pass)
+{
+	const unsigned draws = passDraws; // Count actual submissions, including sorted draws.
+	passDraws = 0;
+	if (!qa::dumpingPasses())
+		return;
+	int w, h;
+	std::vector<u8> rgb;
+	auto *texture = rendContext->isRTT ? rttTexture.get() : fbTex.get();
+	if (!texture || !readTarget(texture, rgb, w, h))
+		throw RendererException("QA pass readback failed");
+	qa::passImage(list, pass, draws, rendContext->fb_W_SOF1 & VRAM_MASK,
+			rendContext->isRTT, w, h, std::move(rgb));
 }
 
 void DX11Renderer::drawStrips()
@@ -986,10 +1014,13 @@ void DX11Renderer::drawStrips()
         		op_count, pt_count, tr_count, mvo_count, current_pass.autosort);
 
 		drawList<ListType_Opaque, false>(rendContext->global_param_op, previous_pass.op_count, op_count);
+		dumpPass("opaque", render_pass);
 
 		drawList<ListType_Punch_Through, false>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
+		dumpPass("punch_through", render_pass);
 
 		drawModVols(previous_pass.mvo_count, mvo_count);
+		dumpPass("modvol", render_pass);
 
 		if (current_pass.autosort)
 		{
@@ -1002,6 +1033,7 @@ void DX11Renderer::drawStrips()
 		{
 			drawList<ListType_Translucent, false>(rendContext->global_param_tr, previous_pass.tr_count, tr_count);
 		}
+		dumpPass("translucent", render_pass);
 		previous_pass = current_pass;
     }
 }
@@ -1367,10 +1399,32 @@ void DX11Renderer::writeFramebufferToVRAM()
 	WriteFramebuffer<2, 1, 0, 3>(width, height, (u8 *)tmp_buf.data(), texAddress, rendContext->fb_W_CTRL, linestride, finalClip);
 }
 
+void DX11Renderer::restoreQaFrame(const std::vector<u8>& png)
+{
+	frameRenderedOnce = false;
+	int w, h, channels;
+	if (png.empty() || !stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &channels)
+			|| w > 8192 || h > 8192)
+		return;
+	auto *pixels = stbi_load_from_memory(png.data(), int(png.size()), &w, &h, &channels, STBI_rgb_alpha);
+	if (!pixels)
+		return;
+	for (int i = 0; i < w * h; ++i)
+		std::swap(pixels[4*i], pixels[4*i+2]);
+	resize(w, h);
+	deviceContext->UpdateSubresource(fbTex, 0, nullptr, pixels, w * 4, 0);
+	stbi_image_free(pixels);
+	frameRenderedOnce = true;
+	clearLastFrame = false;
+}
+
 bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 {
 	if (!frameRenderedOnce)
 		return false;
+
+	if (qa::headless())
+		return fbTex && readTarget(fbTex, data, width, height);
 
 	if (width != 0) {
 		height = width / aspectRatio;
@@ -1421,8 +1475,17 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	ID3D11RenderTargetView *nullView = nullptr;
 	deviceContext->OMSetRenderTargets(1, &nullView, nullptr);
 #endif
+	return readTarget(dstTex, data, width, height);
+}
+
+bool DX11Renderer::readTarget(ID3D11Texture2D *texture, std::vector<u8>& data, int& width, int& height)
+{
 	D3D11_TEXTURE2D_DESC desc;
-	dstTex->GetDesc(&desc);
+	texture->GetDesc(&desc);
+	width = desc.Width;
+	height = desc.Height;
+	data.clear();
+	data.reserve(size_t(width) * height * 3);
 	desc.Usage = D3D11_USAGE_STAGING;
 	desc.BindFlags = 0;
 	desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1435,7 +1498,7 @@ bool DX11Renderer::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 		WARN_LOG(RENDERER, "Staging screenshot texture creation failed");
 		return false;
 	}
-	deviceContext->CopyResource(stagingTex, dstTex);
+	deviceContext->CopyResource(stagingTex, texture);
 
 	D3D11_MAPPED_SUBRESOURCE mappedSubres;
 	hr = deviceContext->Map(stagingTex, 0, D3D11_MAP_READ, 0, &mappedSubres);

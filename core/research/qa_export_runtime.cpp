@@ -11,7 +11,7 @@
 #include "hw/sh4/sh4_sched.h"
 #include "reios/reios.h"
 #include "research/aica_observation.h"
-#include "qa_export_draw.h"
+#include "qa_export_cpu.h"
 #include "version.h"
 #include "qa_export_overrides.h"
 #include "research_control.h"
@@ -22,6 +22,12 @@
 #include <chrono>
 #include <memory>
 
+#include "qa_export_images.h"
+#include "qa_snapshot_loader.h"
+#include "qa_export_audio.h"
+
+#include "qa_checkpoint.h"
+
 namespace qa {
 namespace fs = std::filesystem;
 namespace {
@@ -31,7 +37,11 @@ std::vector<Poke> pokes;
 std::vector<Overlay> redirects;
 std::atomic<bool> exitRequested{false};
 uint32_t vb, drawNumber, firstDigest, lastDigest;
-uint64_t samples, voiceMask, fold;
+uint64_t samples, fold;
+AudioWindow audio;
+PassDump passes;
+uint32_t stepTarget, forceCapture, baseVblank;
+bool pendingSave;
 std::array<uint64_t,4096> pages;
 std::vector<uint32_t> captures;
 std::vector<int16_t> pcm;
@@ -66,43 +76,13 @@ void meta(bool complete, uint64_t drops)
 		{"memory_regions",json::array({{{"region_id",0},{"name","main_ram"},{"guest_phys_base","0x0c000000"},
 			{"guest_virt_base","0x8c000000"},{"size_bytes",16777216},{"page_size_bytes",4096},
 			{"page_count",4096},{"ram_byte_order","little"}}})},
+		{"snapshot_base_vblank",baseVblank},{"snapshot_tier",opt.snapshot.empty() ? 0 : 2},{"input_offset_vblank",opt.offset},
 		{"exports_enabled",opt.kinds},{"ram_pokes",opt.pokes},{"vblanks_simulated",vb},{"vblanks_digested",{firstDigest,lastDigest}},
 		{"vblanks_captured",captures},{"audio_total_frames",samples}};
 	std::ofstream out;
 	output(out,opt.dir / "meta.json");
 	out << doc.dump(2,' ',false,json::error_handler_t::replace) << '\n';
 	out.close();
-}
-
-void cpuRecord(json& row, bool full)
-{
-	const auto& c = Sh4cntx;
-	std::array<uint32_t,52> cpu{};
-	std::copy_n(c.r,16,cpu.begin());
-	std::copy_n(c.r_bank,8,cpu.begin()+16);
-	uint32_t control[] = {c.pc,c.pr,c.gbr,c.vbr,c.ssr,c.spc,c.sgr,c.dbr,c.mac.h,c.mac.l,c.sr.getFull(),c.fpul};
-	std::copy_n(control,12,cpu.begin()+24);
-	memcpy(cpu.data()+36,c.sq_buffer,sizeof c.sq_buffer);
-	std::array<uint32_t,33> fp;
-	memcpy(fp.data(),c.fr,sizeof c.fr);
-	memcpy(fp.data()+16,c.xf,sizeof c.xf);
-	fp[32] = c.fpscr.full;
-	row["pc"] = hex(c.pc,8);
-	row["cpu_digest"] = hex(qa_fnv1a64(cpu.data(),sizeof cpu));
-	row["fpu_simd_digest"] = hex(qa_fnv1a64(fp.data(),sizeof fp));
-	json& regs = row["regs_full"];
-	if (!full) return;
-	auto bank = [&](const char *name, const uint32_t *values, size_t count) {
-		for (size_t i = 0; i < count; ++i) regs[name].push_back(hex(values[i],8));
-	};
-	bank("r",cpu.data(),16);
-	bank("r_bank",cpu.data()+16,8);
-	bank("sq_bits",cpu.data()+36,16);
-	bank("fr_bits",fp.data(),16);
-	bank("xf_bits",fp.data()+16,16);
-	const char *names[] = {"pc","pr","gbr","vbr","ssr","spc","sgr","dbr","mach","macl","sr","fpul"};
-	for (size_t i = 0; i < std::size(names); ++i) regs[names[i]] = hex(control[i],8);
-	regs["fpscr"] = hex(fp[32],8);
 }
 
 json ramRecord()
@@ -124,39 +104,26 @@ json ramRecord()
 		{"bin_offset",pos},{"bin_bytes",_ftelli64(ram.get()) - pos}};
 }
 
-void screenshot()
+fs::path passDir(unsigned frame)
 {
-	int w = 0, h = 0;
-	std::vector<u8> rgb;
-	check(renderer != nullptr, "Renderer unavailable");
-	if (!renderer->GetLastFrame(rgb,w,h)) {
-		// Before the first TA frame, use the guest scanout (including border blanking).
-		FramebufferInfo info;
-		info.update();
-		renderer->RenderFramebuffer(info);
-		check(renderer->GetLastFrame(rgb,w,h), "Framebuffer readback failed");
-	}
-	check(w > 0 && h > 0
-		&& rgb.size() == size_t(w)*h*3, "No rendered frame at requested vblank");
-	char path[64];
-	snprintf(path,sizeof path,"vblank_%06u.png",vb);
-	std::ofstream png;
-	output(png,opt.dir / "frames" / path);
-	stbi_flip_vertically_on_write(0);
-	check(stbi_write_png_to_func([](void *p, void *buf, int size) {
-		static_cast<std::ofstream *>(p)->write(static_cast<char *>(buf),size);
-	},&png,w,h,3,rgb.data(),0) != 0,"PNG write failed");
-	png.close();
+	return opt.dir / "passes" / numbered("frame_",frame);
+}
+
+bool capturing(unsigned frame)
+{
+	return opt.capture.contains(frame) || opt.passes.contains(frame) || frame == forceCapture;
 }
 
 void record()
 {
 	++vb;
 	for (const auto& poke : pokes) poke.apply(vb);
-	const bool capture = opt.capture.contains(vb);
+	const bool capture = capturing(vb);
+	if (opt.passes.contains(vb)) passes.finish(passDir(vb),vb);
+	pendingSave = opt.saves.contains(vb);
 	if (capture) {
 		captures.push_back(vb);
-		if (opt.has("frames")) screenshot();
+		if (opt.has("frames") || vb == forceCapture) screenshot(opt.dir,vb);
 		if (draws.is_open())
 			draws << json{{"vblank",vb},{"n",drawNumber},{"pass_id",0},{"k","present"}}.dump() << '\n';
 	}
@@ -165,22 +132,20 @@ void record()
 		check(pcm.empty() || fwrite(pcm.data(),2,pcm.size(),wav.get()) == pcm.size(),"PCM write failed");
 		samples += pcm.size()/2;
 	}
-	if (digests.is_open() && opt.digest.contains(vb)) {
+	if (digests.is_open() && (opt.digest.contains(vb) || (wav && capture))) {
 		const auto& p = replay.state[0].pad;
 		json row = {{"vblank",vb},{"emu_tick",sh4_sched_now64()},
 			{"pad0",{{"buttons",hex(p.buttons,4)},{"lt",p.left},{"rt",p.right},{"lx",p.x},{"ly",p.y}}}};
 		if (opt.has("cpu")) cpuRecord(row, vb == 1 || capture || (opt.regsEvery && vb % opt.regsEvery == 0));
 		if (ram) row["ram4k"] = ramRecord();
-		if (wav) row["audio"] = {{"samples_this_vblank",pcm.size()/2},{"samples_total",samples},
-			{"pcm_vblank_digest",hex(qa_fnv1a64(pcm.data(),pcm.size()*2))},
-			{"active_voices",std::bitset<64>(voiceMask).count()},{"active_voice_mask_lo",hex(voiceMask)},
-			{"dsp_active",config::DSPEnabled.get()},{"ring_or_dma_cursor",hex(aica::dsp::state.MDEC_CT,8)}};
+		if (wav) row["audio"] = audio.record(pcm,samples,capture);
 		digests << row.dump() << '\n';
 		if (!firstDigest) firstDigest = vb;
 		lastDigest = vb;
 	}
 	pcm.clear();
-	replay.advance(vb);
+	audio = {};
+	replay.advance(uint64_t(vb)+opt.offset+(!opt.snapshot.empty() && opt.input.empty()));
 	done = vb == opt.stop;
 }
 } // namespace
@@ -216,11 +181,15 @@ void configure(int& argc, char **argv)
 {
 	opt.parse(argc,argv);
 	if (!headless()) return;
+	if (!opt.snapshot.empty()) loadSnapshot(opt,replay,baseVblank);
 	fs::create_directories(opt.dir);
 	meta(false,0);
 	if (!opt.input.empty()) replay.load(opt.input);
+	replay.advance(uint64_t(opt.offset)+(!opt.snapshot.empty() && opt.input.empty()));
 	for (auto& p : opt.pokes) pokes.emplace_back(p);
 	if (!opt.control.empty()) {
+		for (int player = 2; player <= 4; ++player)
+			config::setTransient("input","device" + std::to_string(player),"0");
 		const std::string prefix = "tcp:127.0.0.1:";
 		auto comma = opt.control.find(",token=");
 		check(opt.control.rfind(prefix,0) == 0,"Expected loopback QA control address");
@@ -251,7 +220,98 @@ bool vblank()
 	} catch (...) {
 		error = std::current_exception();
 	}
-	return done || bool(error);
+	return done || bool(error) || pendingSave || (stepTarget && vb == stepTarget);
+}
+
+bool dumpingPasses()
+{
+	return headless() && !done && !error && opt.passes.contains(vb+1);
+}
+
+void passImage(const char *list, unsigned pass, unsigned draws, unsigned addr, bool rtt,
+		unsigned w, unsigned h, std::vector<unsigned char> rgb)
+{
+	try {
+		passes.add(passDir(vb+1),list,pass,draws,addr,rtt,w,h,std::move(rgb));
+	} catch (...) { error = std::current_exception(); }
+}
+
+void stateFile(const std::string& path, bool save)
+{
+	check(opt.snapshot.empty(),"GPU replay does not contain a machine state");
+	check(!emu.running() && !path.empty(),"Expected a paused emulator and state path");
+	if (save) saveCheckpoint(path,baseVblank+vb);
+	else {
+		const u32 loadedBase = loadCheckpoint(path);
+		if (!vb) baseVblank = loadedBase;
+		pcm.clear();
+		audio = {};
+	}
+}
+
+void setPad(unsigned player, unsigned buttons, int x, int y, unsigned lt, unsigned rt)
+{
+	auto& p = replay.state.at(player);
+	p.connected = 1;
+	p.pad.buttons = buttons;
+	p.pad.x = int8_t(x);
+	p.pad.y = int8_t(y);
+	p.pad.left = uint8_t(lt);
+	p.pad.right = uint8_t(rt);
+}
+
+unsigned captureNow()
+{
+	check(!emu.running(),"Pause before capturing");
+	screenshot(opt.dir,vb);
+	json row = {{"vblank",vb},{"channels",channels(0)}};
+	if (opt.snapshot.empty()) {
+		row["ram_digest"] = hex(qa_fnv1a64(&mem_b[0],RAM_SIZE));
+		cpuRecord(row,true);
+		std::ofstream memory;
+		output(memory,opt.dir / numbered("ram_",vb,".bin"));
+		memory.write(reinterpret_cast<const char *>(&mem_b[0]),RAM_SIZE);
+		memory.close();
+	}
+	std::ofstream out;
+	output(out,opt.dir / numbered("capture_",vb,".json"));
+	out << row.dump() << '\n';
+	out.close();
+	if (captures.empty() || captures.back() != vb) captures.push_back(vb);
+	return vb;
+}
+
+static void advance()
+{
+	if (opt.snapshot.empty()) emu.render();
+	else {
+		renderSnapshotFrame(vb);
+		vblank();
+	}
+	// Serialize only after the SH-4 scheduler has returned from the vblank callback.
+	if (pendingSave && !error) {
+		pendingSave = false;
+		fs::create_directories(opt.dir / "states");
+		auto path = opt.dir / "states" / numbered("vblank_",vb,".state");
+		saveCheckpoint(path.u8string(),baseVblank+vb);
+	}
+}
+
+unsigned step(unsigned count, bool capture)
+{
+	check(!emu.running() && count && count <= UINT32_MAX-vb && (!opt.stop || count <= opt.stop-vb),
+			"Step requires a paused emulator and a count within the run");
+	stepTarget = vb + count;
+	forceCapture = capture ? stepTarget : 0;
+	emu.start();
+	while (vb < stepTarget && emu.running() && !error && !exitRequested)
+		advance();
+	emu.stop();
+	const auto target = stepTarget;
+	stepTarget = forceCapture = 0;
+	if (error) std::rethrow_exception(error);
+	check(vb == target,"Incomplete step");
+	return vb;
 }
 
 int run()
@@ -264,7 +324,7 @@ int run()
 		"Expected a Dreamcast disc");
 	check(!config::ThreadedRendering && !config::DynarecEnabled && config::AudioBackend.get() == "null",
 		"Conflicting QA configuration");
-	if (opt.has("frames")) fs::create_directories(opt.dir / "frames");
+	if (!opt.loadState.empty()) stateFile(opt.loadState.u8string(),false);
 	if (opt.has("cpu") || opt.has("ram4k") || opt.has("audio")) output(digests,opt.dir / "vblank_digests.jsonl");
 	if (opt.has("ram4k")) { open(ram,"ram4k_pages.bin"); check(qa_ram_begin(ram.get(),1),"RAM header"); }
 	if (opt.has("geom")) { open(geom,"bones_or_verts.bin"); check(qa_geom_begin(geom.get(),QA_DC),"Geometry header"); }
@@ -274,26 +334,24 @@ int run()
 		open(wav,"audio.wav");
 		check(qa_wav_header(wav.get(),44100,0),"WAV header");
 		aicaSub = research::subscribeAicaObservations([](const auto& a) {
-			if (a.type != research::AicaObservationType::SampleFrame || done) return;
-			pcm.push_back(a.finalLeft);
-			pcm.push_back(a.finalRight);
-			voiceMask = a.activeChannelMask;
+			if (!done) audio.observe(a,pcm);
 		});
 	}
-	if (opt.has("draws") || geom) {
-		output(draws,opt.dir / "draws.jsonl");
+	if (!opt.snapshot.empty()) prepareSnapshotFrame(0);
+	if (opt.has("draws") || geom || opt.saves.every || !opt.saves.spans.empty()) {
+		if (opt.has("draws") || geom) output(draws,opt.dir / "draws.jsonl");
 		drawSub = research::subscribePvrDrawObservations([](const auto& d) {
 			if (d.type != research::PvrDrawObservationType::PrimitiveDecoded || done || error
-					|| !opt.capture.contains(vb+1)) return;
+					|| !draws.is_open() || !capturing(vb+1)) return;
 			try { draws << drawRow(d,vb+1,drawNumber++,geom.get()).dump() << '\n'; }
 			catch (...) { error = std::current_exception(); }
 		});
 	}
 	for (const auto& path : opt.vfs) redirects.emplace_back(path);
-	if (!opt.paused) emu.start();
+	if (!opt.paused || opt.steps) emu.start();
 	while (!done && !error && !exitRequested) {
 		research::pollResearchControl();
-		if (emu.running()) emu.render();
+		if (emu.running() && !exitRequested && !done) advance();
 		else if (config::ResearchControlPort.get()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		else break;
 	}
@@ -302,7 +360,7 @@ int run()
 	research::unsubscribeAicaObservations(aicaSub);
 	rend_term_renderer();
 	if (error) std::rethrow_exception(error);
-	check(done || (!opt.stop && exitRequested),"Emulation ended before stop vblank");
+	check(done || exitRequested,"Emulation ended before stop vblank");
 	if (wav) check(qa_wav_header(wav.get(),44100,samples),"WAV finalize");
 	for (auto f : {&wav,&geom,&ram})
 		if (*f) check(fclose(f->release()) == 0,"Binary close failed");

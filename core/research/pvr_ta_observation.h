@@ -76,6 +76,8 @@ struct PvrTaBlockProvenance
 	std::uint32_t sourceAddress = UINT32_MAX;
 	std::uint32_t taAddress = UINT32_MAX;
 	bool available = false;
+	bool hasXmtrx = false;
+	std::array<float, 16> xmtrx {};
 };
 
 struct PvrTaVramRead

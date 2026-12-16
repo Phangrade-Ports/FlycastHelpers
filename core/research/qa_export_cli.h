@@ -54,13 +54,15 @@ struct Range {
 };
 
 struct Options {
-	std::filesystem::path dir, input;
+	std::filesystem::path dir, input, loadState, snapshot;
 	std::set<std::string> kinds;
 	uint32_t stop = 0, seed = 946684800, regsEvery = 0;
 	bool enabled = false, paused = false;
 	std::string control;
 	std::vector<std::string> vfs, pokes;
-	Range capture, digest;
+	Range capture, digest, saves, passes;
+	uint32_t offset = 0, steps = 0;
+	bool explicitPasses = false;
 
 	bool has(const char *kind) const { return kinds.count(kind) != 0; }
 
@@ -90,6 +92,14 @@ struct Options {
 			else if (key == "--qa-poke") pokes.push_back(v);
 			else if (key == "--qa-control") control = v;
 			else if (key == "--qa-input") input = std::filesystem::u8path(v);
+			else if (key == "--qa-input-offset-vblank") offset = number(v);
+			else if (key == "--qa-load-state") loadState = std::filesystem::u8path(v);
+			else if (key == "--qa-load-snapshot") snapshot = std::filesystem::u8path(v);
+			else if (key == "--qa-save-state-vblanks") saves.parse(v);
+			else if (key == "--qa-pass-dump-frame") { passes.parse(v); explicitPasses = true; }
+			else if (key == "--qa-step-frames") {
+				if (!(steps = number(v))) throw std::invalid_argument("Expected a positive frame count");
+			}
 			else if (key == "--qa-capture-vblanks") captures = v;
 			else if (key == "--qa-vblanks") digest.parse(v);
 			else if (key == "--qa-stop-vblank") stop = number(v);
@@ -102,14 +112,19 @@ struct Options {
 		argv[next] = nullptr;
 		if (dir.empty() || seed > UINT32_MAX - 631152000u)
 			throw std::invalid_argument("Expected --qa-export-dir and a representable RTC seed");
-		if (paused && control.empty()) throw std::invalid_argument("Paused QA needs --qa-control");
+		if (!snapshot.empty() && (saves.every || !saves.spans.empty()))
+			throw std::invalid_argument("A GPU pack cannot create machine checkpoints");
+		if (!snapshot.empty() && !loadState.empty()) throw std::invalid_argument("Choose one QA state source");
+		if (steps && stop && steps != stop) throw std::invalid_argument("Conflicting QA frame limits");
+		if (steps) stop = steps;
+		if (paused && control.empty() && !steps) throw std::invalid_argument("Paused QA needs --qa-control");
 		if (captures != "stop") capture.parse(captures);
 		else if (stop) capture.spans.emplace_back(stop, stop);
 		if (streams == "minimal") streams = "meta,frames,audio";
 		if (streams == "render") streams = "meta,frames,draws,geom";
 		if (streams == "sim") streams = "meta,cpu,ram4k,audio";
 		if (streams == "all") streams = "meta,frames,draws,geom,cpu,ram4k,audio";
-		const std::set<std::string> valid{"meta","frames","draws","geom","cpu","ram4k","audio"};
+		const std::set<std::string> valid{"meta","frames","draws","geom","cpu","ram4k","audio","passes"};
 		for (;;) {
 			auto comma = streams.find(',');
 			auto kind = streams.substr(0, comma);
@@ -119,6 +134,8 @@ struct Options {
 			streams.erase(0, comma + 1);
 		}
 		kinds.insert("meta");
+		if (explicitPasses) kinds.insert("passes");
+		else if (has("passes")) passes = capture;
 		dir = std::filesystem::absolute(dir);
 	}
 };
@@ -132,13 +149,17 @@ struct Replay {
 	void load(const std::filesystem::path& path)
 	{
 		std::ifstream in(path, std::ios::binary);
+		load(in, std::filesystem::file_size(path));
+	}
+
+	void load(std::istream& in, uint64_t size)
+	{
 		in.exceptions(std::ios::failbit | std::ios::badbit);
 		auto read = [&](void *p, size_t n) { if (n) in.read(static_cast<char *>(p), n); };
 		auto word = [&]() { uint32_t n; read(&n, 4); return n; };
 		char magic[8];
 		read(magic, 8);
 		if (memcmp(magic, "PORTREC1", 8)) throw std::invalid_argument("Invalid PORTREC1");
-		auto size = std::filesystem::file_size(path);
 		auto section = [&](auto& dst, bool skip) {
 			uint32_t n = word();
 			if (n > (256u << 20) || uint64_t(in.tellg()) + n > size)
@@ -170,7 +191,7 @@ struct Replay {
 		advance(0);
 	}
 
-	void advance(uint32_t vb)
+	void advance(uint64_t vb)
 	{
 		while (pad < pads.size() && pads[pad].vblank <= vb) state[0].pad = pads[pad++];
 		while (other < others.size() && others[other].pad.vblank <= vb) {

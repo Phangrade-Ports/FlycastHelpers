@@ -228,6 +228,19 @@ ControlActions makeEmulatorActions(UiTaskQueue& uiTasks)
 				emu.start();
 		}, 5s);
 	};
+	if (qa::headless())
+	{
+		actions.stateFile = [&uiTasks](const std::string& path, bool save) {
+			uiTasks.run([path, save] { withEmulatorPaused([&] { qa::stateFile(path, save); }); }, 30s);
+		};
+		actions.step = [&uiTasks](unsigned n, bool capture) {
+			return uiTasks.run([=] { return qa::step(n, capture); }, 300s);
+		};
+		actions.capture = [&uiTasks] { return uiTasks.run(qa::captureNow, 30s); };
+		actions.setPad = [&uiTasks](unsigned p, unsigned buttons, int x, int y, unsigned lt, unsigned rt) {
+			uiTasks.run([=] { qa::setPad(p, buttons, x, y, lt, rt); }, 5s);
+		};
+	}
 	actions.saveState = [&uiTasks](int slot) {
 		uiTasks.run([slot] {
 			if (!dc_savestateAllowed())

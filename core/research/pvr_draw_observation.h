@@ -131,6 +131,8 @@ struct PvrDrawObservation
 	std::uint32_t contextAddress = UINT32_MAX;
 	std::uint64_t contextGeneration = 0;
 	std::uint32_t renderPass = 0;
+	std::uint32_t targetWidth = 0, targetHeight = 0, targetAddress = 0, packMode = 0;
+	bool renderToTexture = false, autosort = false;
 	std::uint32_t listType = UINT32_MAX;
 	PvrPrimitiveKind primitiveKind = PvrPrimitiveKind::PolygonStrip;
 	PvrPrimitiveOwnerClass ownerClass = PvrPrimitiveOwnerClass::Unowned;

@@ -60,6 +60,14 @@ public:
 
 	int countCycles(u16 op);
 
+	// Issue pairing and the initial memory-access penalty are interpreter
+	// state, independent of the architectural register file.
+	u32 issueState() const { return u32(lastUnit) | (u32(memOps < 3 ? memOps : 3) << 8); }
+	void restoreIssueState(u32 state) {
+		lastUnit = (state & 255) <= CO ? sh4_eu(state & 255) : CO;
+		memOps = (state >> 8) & 3;
+	}
+
 	void reset()
 	{
 		lastUnit = CO;

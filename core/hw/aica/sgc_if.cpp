@@ -1499,6 +1499,36 @@ void term()
 	dsp::term();
 }
 
+// AUD0 follows the register file with 64 36-byte envelope records.
+// Preserve sample cursors for sustained voices across consecutive packs.
+void restoreQaVoices(const u8 *envelopes)
+{
+	for (unsigned i = 0; i < 64; ++i)
+	{
+		auto& c = Chans[i];
+		c.ccd->KYONEX = 0;
+		for (u32 reg = 0; reg <= 0x44; reg += 4)
+			c.RegWrite(reg, 2);
+	}
+	aica_reg[1] |= 0x80;
+	WriteChannelReg(0, 0, 2);
+	if (envelopes == nullptr)
+		return;
+	for (unsigned i = 0; i < 64; ++i)
+	{
+		auto& c = Chans[i];
+		if (!c.enabled) continue;
+		u32 state;
+		float attenuation;
+		memcpy(&state, envelopes + 36*i, 4);
+		memcpy(&attenuation, envelopes + 36*i + 4, 4);
+		if (state <= EG_Release && attenuation >= 0 && attenuation <= 1023) {
+			c.SetAegState(EGState(state));
+			c.AEG.SetValue(u32(attenuation));
+		}
+	}
+}
+
 void WriteChannelReg(u32 channel, u32 reg, int size)
 {
 	Chans[channel].RegWrite(reg, size);

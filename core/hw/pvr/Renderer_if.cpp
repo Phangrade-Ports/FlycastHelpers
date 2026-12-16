@@ -1,4 +1,5 @@
 #include "Renderer_if.h"
+#include "research/qa_state_file.h"
 #include "spg.h"
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
@@ -42,6 +43,15 @@ static bool rendererEnabled = true;
 
 static bool presented;
 static u32 fbAddrHistory[2] { 1, 1 };
+
+void qa::framebufferHistory(u32 (&addresses)[2], bool restore)
+{
+	if (restore)
+		std::copy_n(addresses, 2, fbAddrHistory);
+	else
+		std::copy_n(fbAddrHistory, 2, addresses);
+}
+
 static u64 lastScreenRenderGeneration;
 static u32 lastScreenRenderWriteAddress = UINT32_MAX;
 

@@ -19,6 +19,8 @@ public:
 	Sh4Context *getContext() { return ctx; }
 
 	static Sh4Interpreter *Instance;
+	u32 issueState() { return executionCycles().issueState(); }
+	void restoreIssueState(u32 state) { executionCycles().restoreIssueState(state); }
 
 protected:
 	Sh4Context *ctx = nullptr;

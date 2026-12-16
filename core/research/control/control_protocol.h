@@ -28,6 +28,10 @@ struct ControlActions
 	std::function<json()> status;
 	std::function<void()> pause;
 	std::function<void()> resume;
+	std::function<void(const std::string&, bool)> stateFile;
+	std::function<unsigned(unsigned, bool)> step;
+	std::function<unsigned()> capture;
+	std::function<void(unsigned, unsigned, int, int, unsigned, unsigned)> setPad;
 	std::function<void(int slot)> saveState;
 	std::function<void(int slot)> loadState;
 	std::function<std::vector<std::uint8_t>(std::uint32_t address, std::uint32_t length)> readMemory;

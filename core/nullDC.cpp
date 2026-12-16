@@ -2,6 +2,7 @@
 #include "types.h"
 #include "emulator.h"
 #include "research/qa_export_runtime.h"
+#include "research/qa_state_file.h"
 #include "hw/mem/addrspace.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
@@ -179,26 +180,27 @@ bool dc_savestateAllowed() {
 			&& !settings.naomi.multiboard && !MapleLink::StorageEnabled();
 }
 
-void dc_savestate(int index, const u8 *pngData, u32 pngSize)
+bool dc_saveStateFile(int index, const u8 *pngData, u32 pngSize, const std::string& path, const std::vector<u8>& extra)
 {
 	if (!dc_savestateAllowed())
-		return;
+		return false;
 
 	lastStateFile.clear();
 
 	Serializer ser;
 	dc_serialize(ser);
 
-	void *data = malloc(ser.size());
+	void *data = malloc(ser.size() + extra.size());
 	if (data == nullptr)
 	{
 		WARN_LOG(SAVESTATE, "Failed to save state - could not malloc %d bytes", (int)ser.size());
 		os_notify(i18n::T("Save state failed - memory full"), 5000);
-    	return;
+		return false;
 	}
 
-	ser = Serializer(data, ser.size());
+	ser = Serializer(data, ser.size() + extra.size());
 	dc_serialize(ser);
+	if (!extra.empty()) ser.serialize(extra.data(),extra.size());
 
 	hostfs::File *f = nullptr;
 	std::string filename = "";
@@ -213,7 +215,7 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 #endif
 	{
 		// regular file savestate
-		filename = hostfs::getSavestatePath(index, true);
+		filename = path.empty() ? hostfs::getSavestatePath(index, true) : path;
 		f = hostfs::storage().openFile(filename.c_str(), "wb");
 	}
 	
@@ -222,7 +224,7 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 		WARN_LOG(SAVESTATE, "Failed to save state - could not open %s for writing", filename.c_str());
 		os_notify(i18n::T("Cannot open save file"), 5000);
 		free(data);
-    	return;
+		return false;
 	}
 
 	RZipFile zipFile;
@@ -249,7 +251,7 @@ void dc_savestate(int index, const u8 *pngData, u32 pngSize)
 	free(data);
 	NOTICE_LOG(SAVESTATE, "Saved state to %s size %d", filename.c_str(), (int)ser.size());
 	os_notify(i18n::T("State saved"), 2000);
-	return;
+	return true;
 
 fail:
 	WARN_LOG(SAVESTATE, "Failed to save state - error writing %s", filename.c_str());
@@ -259,13 +261,13 @@ fail:
 	else
 		delete f;
 	free(data);
-	// delete failed savestate?
+	return false;
 }
 
-void dc_loadstate(int index)
+bool dc_loadStateFile(int index, const std::string& path, std::vector<u8> *png, std::vector<u8> *extra)
 {
 	if (!dc_savestateAllowed() || settings.raHardcoreMode)
-		return;
+		return false;
 	u32 total_size = 0;
 
 	hostfs::File *f = nullptr;
@@ -281,7 +283,7 @@ void dc_loadstate(int index)
 #endif
 	{
 		// regular file savestate
-		filename = hostfs::getSavestatePath(index, false);
+		filename = path.empty() ? hostfs::getSavestatePath(index, false) : path;
 		f = hostfs::storage().openFile(filename, "rb");
 	}
 	
@@ -289,7 +291,7 @@ void dc_loadstate(int index)
 	{
 		WARN_LOG(SAVESTATE, "Failed to load state - could not open %s for reading", filename.c_str());
 		os_notify(i18n::T("Save state not found"), 2000);
-		return;
+		return false;
 	}
 	SavestateHeader header;
 	if (f->read(&header, sizeof(header), 1) == 1)
@@ -297,6 +299,13 @@ void dc_loadstate(int index)
 		if (!header.isValid())
 			// seek to beginning of file if this isn't a valid header (legacy savestate)
 			f->seek(0, SEEK_SET);
+		else if (png && header.pngSize && header.pngSize <= 32_MB) {
+			png->resize(header.pngSize);
+			if (f->read(png->data(),1,png->size()) != png->size()) {
+				delete f;
+				return false;
+			}
+		}
 		else
 			// skip png data
 			f->seek(header.pngSize, SEEK_CUR);
@@ -333,7 +342,7 @@ void dc_loadstate(int index)
 			delete f;
 		else
 			zipFile.Close();
-		return;
+		return false;
 	}
 
 	size_t read_size;
@@ -352,22 +361,37 @@ void dc_loadstate(int index)
 		WARN_LOG(SAVESTATE, "Failed to load state - I/O error");
 		os_notify(i18n::T("Failed to load state"), 5000, i18n::T("I/O error"));
 		free(data);
-		return;
+		return false;
 	}
 
 	try {
 		Deserializer deser(data, total_size);
 		emu.loadstate(deser);
 	    NOTICE_LOG(SAVESTATE, "Loaded state ver %d from %s size %d", deser.version(), filename.c_str(), total_size);
-		if (deser.size() != total_size)
+		if (extra && deser.size() < total_size)
+			extra->assign(static_cast<u8 *>(data)+deser.size(),static_cast<u8 *>(data)+total_size);
+		else if (deser.size() != total_size)
 			// Note: this isn't true for RA savestates
 			WARN_LOG(SAVESTATE, "Savestate size %d but only %d bytes used", total_size, (int)deser.size());
 	} catch (const Deserializer::Exception& e) {
 		ERROR_LOG(SAVESTATE, "%s", e.what());
 		os_notify(i18n::T("Failed to load state"), 5000, e.what());
+		free(data);
+		return false;
 	}
 
 	free(data);
+	return true;
+}
+
+void dc_savestate(int index, const u8 *pngData, u32 pngSize)
+{
+	dc_saveStateFile(index, pngData, pngSize, {});
+}
+
+void dc_loadstate(int index)
+{
+	dc_loadStateFile(index, {});
 }
 
 time_t dc_getStateCreationDate(int index)

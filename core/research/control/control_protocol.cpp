@@ -14,7 +14,7 @@ constexpr int ProtocolVersion = 1;
 const char *const Commands[] = {
 	"capabilities", "status", "pause", "resume", "savestate", "loadstate",
 	"mem_read", "mem_write", "mem_dump", "regs", "record_start", "record_stop", "record_status",
-	"checkpoint_set", "checkpoint_clear", "exit",
+	"checkpoint_set", "checkpoint_clear", "step_vblanks", "capture_now", "set_pad", "exit",
 };
 
 std::uint64_t argUnsigned(const json& args, const char *key, std::uint64_t maximum,
@@ -86,8 +86,43 @@ json dispatch(const std::string& command, const json& args, const ControlActions
 		actions.resume();
 		return json::object();
 	}
+	if (command == "step_vblanks")
+	{
+		require(actions.step, "step_vblanks");
+		auto count = unsigned(argUnsigned(args, "count", UINT32_MAX, true));
+		if (!count) throw std::invalid_argument("count must be positive");
+		return json {{"vblank", actions.step(count, args.value("capture", false))}};
+	}
+	if (command == "capture_now")
+	{
+		require(actions.capture, "capture_now");
+		return json {{"vblank", actions.capture()}};
+	}
+	if (command == "set_pad")
+	{
+		require(actions.setPad, "set_pad");
+		auto axis = [&](const char *key) {
+			if (!args.contains(key)) return 0;
+			const auto& a = args.at(key);
+			if (!a.is_number_integer() || a < -128 || a > 127)
+				throw std::invalid_argument("axis must be in [-128,127]");
+			return a.get<int>();
+		};
+		const unsigned player = unsigned(argUnsigned(args, "player", 3, false));
+		actions.setPad(player, unsigned(argUnsigned(args, "buttons", 65535, false)), axis("lx"), axis("ly"),
+				unsigned(argUnsigned(args, "lt", 255, false)), unsigned(argUnsigned(args, "rt", 255, false)));
+		return json {{"player", player}};
+	}
 	if (command == "savestate" || command == "loadstate")
 	{
+		if (args.contains("path"))
+		{
+			require(actions.stateFile, "state file");
+			const auto path = argString(args, "path");
+			if (path.empty() || args.contains("slot")) throw std::invalid_argument("expected a path only");
+			actions.stateFile(path, command == "savestate");
+			return json {{"path", path}};
+		}
 		const int slot = static_cast<int>(argUnsigned(args, "slot", 9, false, 0));
 		if (command == "savestate")
 		{

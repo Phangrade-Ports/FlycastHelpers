@@ -208,7 +208,9 @@ PvrPrimitiveOwnerClass classifyPvrPrimitiveOwnership(
 		for (const PvrTaBlockProvenance& block : *blocks)
 		{
 			sawBlock = true;
-			if (!block.available || !block.initiator.valid)
+			// QA may have observed the submission directly after loading
+			// a list whose original ListInit predates the observation bus.
+			if ((!block.available && !block.hasXmtrx) || !block.initiator.valid)
 				return PvrPrimitiveOwnerClass::Mixed;
 			if (owner == nullptr)
 				owner = &block.initiator;

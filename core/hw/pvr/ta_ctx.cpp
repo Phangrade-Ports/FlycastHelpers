@@ -1,4 +1,5 @@
 #include "ta_ctx.h"
+#include "research/qa_state_file.h"
 #include "spg.h"
 #include "cfg/option.h"
 #include "Renderer_if.h"
@@ -105,6 +106,11 @@ using Lock = std::lock_guard<std::mutex>;
 
 static std::vector<TA_context*> ctx_pool;
 static std::vector<TA_context*> ctx_list;
+
+const std::vector<TA_context *>& qa::pendingContexts()
+{
+	return ctx_list;
+}
 
 TA_context *tactx_Alloc()
 {

@@ -54,6 +54,7 @@ struct DX11Renderer : public Renderer
 	}
 
 	bool RenderLastFrame() override;
+	void restoreQaFrame(const std::vector<u8>& png);
 	BaseTextureCacheData *GetTexture(TSP tsp, TCW tcw, int area) override;
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height) override;
 
@@ -137,6 +138,9 @@ private:
 	void prepareRttRenderTarget(u32 texAddress);
 	void setBaseScissor();
 	void drawStrips();
+	bool readTarget(ID3D11Texture2D *texture, std::vector<u8>& data, int& w, int& h);
+	void dumpPass(const char *list, unsigned pass = 0);
+	unsigned passDraws = 0;
 	template <u32 Type, bool SortingEnabled>
 	void drawList(const std::vector<PolyParam>& gply, int first, int count);
 	template <u32 Type, bool SortingEnabled>

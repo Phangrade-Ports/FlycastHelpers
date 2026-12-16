@@ -5,6 +5,7 @@
 #include "pvr_mem.h"
 #include "research/pvr_presentation_observation.h"
 #include "research/pvr_ta_observation.h"
+#include "research/qa_export_runtime.h"
 
 /*
 	Threaded TA Implementation
@@ -573,13 +574,23 @@ static void DYNACALL ta_thd_data32_i(const simd256_t *data,
 	if (unlikely(must_handle))
 		ta_handle_cmd(trans);
 
-	const research::PvrTaBlockProvenance provenance =
+	research::PvrTaBlockProvenance provenance =
 			research::observePvrTaAcceptedBlock(source, sourceAddress, taAddress,
 			reinterpret_cast<const u8 *>(data), contextAddress, taRenderPass,
 			listTypeBefore, ta_fsm_cl, parserStateBefore, ta_cur_state,
 			sh4_sched_now64());
-	if (provenance.available)
+	if (provenance.available || (qa::headless() && research::pvrDrawObservationBusActive()))
+	{
+		// After load, the current list may predate the observation bus. Keep
+		// its block offsets without inventing a ListInit or a context ID.
+		const auto ordinal = size_t(ta_tad.thd_data - ta_tad.thd_root) / 32 - 1;
+		if (ta_ctx->researchBlockProvenance.size() < ordinal)
+			ta_ctx->researchBlockProvenance.resize(ordinal);
+		// Capture the submitting SH-4 bank before the renderer consumes the stream.
+		std::memcpy(provenance.xmtrx.data(), Sh4cntx.xf, sizeof Sh4cntx.xf);
+		provenance.hasXmtrx = true;
 		ta_ctx->researchBlockProvenance.push_back(provenance);
+	}
 }
 
 void DYNACALL ta_vtx_data32(const SQBuffer *data,

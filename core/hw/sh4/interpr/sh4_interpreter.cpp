@@ -15,6 +15,7 @@
 #include "../sh4_cycles.h"
 #include "research/sh4_observation_runtime.h"
 #include "cfg/option.h"
+#include "research/qa_export_runtime.h"
 
 Sh4ICache icache;
 Sh4OCache ocache;
@@ -117,7 +118,10 @@ void Sh4Interpreter::Start()
 void Sh4Interpreter::Stop()
 {
 	ctx->CpuRunning = false;
-	ctx->cycle_counter = 0;
+	// Headless rendering and checkpoint requests may yield at different
+	// points. Finish the current slice and preserve its remaining cycles.
+	if (!qa::headless())
+		ctx->cycle_counter = 0;
 }
 
 void Sh4Interpreter::Step()

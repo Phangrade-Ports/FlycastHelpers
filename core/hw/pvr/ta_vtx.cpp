@@ -12,6 +12,7 @@
 #include "cfg/option.h"
 #include "hw/sh4/sh4_sched.h"
 #include "research/sha256.h"
+#include "research/qa_export_runtime.h"
 
 #include <algorithm>
 #include <cstring>
@@ -118,7 +119,7 @@ protected:
 	static void appendResearchBlock(
 			std::vector<research::PvrTaBlockProvenance>& destination)
 	{
-		if (CurrentResearchBlock != nullptr && CurrentResearchBlock->available)
+		if (CurrentResearchBlock != nullptr && (CurrentResearchBlock->available || CurrentResearchBlock->hasXmtrx))
 			destination.push_back(*CurrentResearchBlock);
 	}
 
@@ -1249,6 +1250,12 @@ static void setPrimitiveIdentity(research::PvrDrawObservation& observation,
 	observation.renderGeneration = ctx.rend.researchRenderGeneration;
 	observation.contextAddress = ctx.Address;
 	observation.renderPass = renderPass;
+	observation.targetWidth = ctx.rend.framebufferWidth;
+	observation.targetHeight = ctx.rend.framebufferHeight;
+	observation.targetAddress = ctx.rend.fb_W_SOF1 & VRAM_MASK;
+	observation.packMode = ctx.rend.fb_W_CTRL.fb_packmode;
+	observation.renderToTexture = ctx.rend.isRTT;
+	observation.autosort = ctx.rend.render_passes.back().autosort;
 	const auto useGeneration = [&observation](
 			const std::vector<research::PvrTaBlockProvenance>& blocks) {
 		for (const auto& block : blocks)
@@ -1331,12 +1338,13 @@ static void observePolygonPrimitives(TA_context& ctx,
 		if (parameter.count == 0)
 			continue;
 		const bool background = includesBackground && index == 0;
-		if (!background && (parameter.researchParameterBlocks.empty()
+		if (!background && !qa::headless() && !ctx.replayPass && (parameter.researchParameterBlocks.empty()
 				|| parameter.researchVertexBlocks.empty()))
 		{
 			// A save state can restore renderer parameters without their
 			// pre-capture TA input. They remain drawable, but are not emitted
-			// as causally reconstructed guest primitives.
+			// as causally reconstructed guest primitives. QA still exports the
+			// geometry with missing owner and matrix fields.
 			parameter.researchPrimitiveGeneration = 0;
 			continue;
 		}
@@ -1453,8 +1461,8 @@ static void observeModifierPrimitives(TA_context& ctx,
 		ModifierVolumeParam& parameter = parameters[index];
 		if (parameter.count == 0)
 			continue;
-		if (parameter.researchParameterBlocks.empty()
-				|| parameter.researchVertexBlocks.empty())
+		if (!qa::headless() && !ctx.replayPass && (parameter.researchParameterBlocks.empty()
+				|| parameter.researchVertexBlocks.empty()))
 		{
 			parameter.researchPrimitiveGeneration = 0;
 			continue;
@@ -1620,7 +1628,10 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		{
 			vd_rc.render_passes.emplace_back();
 			RenderPass& render_pass = vd_rc.render_passes.back();
-			getRegionSettings(pass, render_pass);
+			if (childCtx->replayPass)
+				render_pass = *childCtx->replayPass;
+			else
+				getRegionSettings(pass, render_pass);
 			render_pass.op_count = vd_rc.global_param_op.size();
 			render_pass.pt_count = vd_rc.global_param_pt.size();
 			render_pass.tr_count = vd_rc.global_param_tr.size();
@@ -1637,7 +1648,10 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		pass++;
 	}
 
-	setTileClipping(ctx->rend);
+	if (ctx->replayPass)
+		ctx->rend.tileClip = ctx->rend.fbClip;
+	else
+		setTileClipping(ctx->rend);
 	vd_ctx = nullptr;
 }
 
