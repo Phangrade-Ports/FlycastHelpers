@@ -42,6 +42,37 @@ struct Submission {
 };
 std::vector<std::vector<Submission>> frames;
 u64 generation;
+constexpr size_t mmioSize = 0x10000;
+
+void restoreVideo(unsigned index)
+{
+	// MMIO starts at 0x005f0000, with the PVR at 0x005f8000. Restore only
+	// display state, without triggering guest register writes or rescheduling sync.
+	const auto& mmio = snapshot.get("MMIO",index,true);
+	auto read = [&](u32 offset, u32 fallback) {
+		u32 value = fallback;
+		if (!mmio.empty())
+			memcpy(&value,mmio.data()+0x8000+offset,sizeof value);
+		return value;
+	};
+
+	// Legacy GPU0 contains no timing. Use 640x480 progressive RGB565 so
+	// getPvrFramebufferSize doesn't cap the source at the reset mode's 240 lines.
+	FB_R_CTRL.full = read(FB_R_CTRL_addr,0x00800005);
+	FB_R_SIZE.full = read(FB_R_SIZE_addr,(1u << 20) | (479u << 10) | 319u);
+	FB_R_SOF1 = read(FB_R_SOF1_addr,0);
+	FB_R_SOF2 = read(FB_R_SOF2_addr,0);
+	FB_W_CTRL.full = read(FB_W_CTRL_addr,0);
+	FB_W_SOF1 = read(FB_W_SOF1_addr,0);
+	FB_W_SOF2 = read(FB_W_SOF2_addr,0);
+	FB_W_LINESTRIDE.full = read(FB_W_LINESTRIDE_addr,160);
+	SPG_CONTROL.full = read(SPG_CONTROL_addr,0);
+	SPG_LOAD.full = read(SPG_LOAD_addr,(524u << 16) | 857u);
+	VO_CONTROL.full = read(VO_CONTROL_addr,0x108);
+	VO_STARTX.full = read(VO_STARTX_addr,0xa8);
+	VO_STARTY.full = read(VO_STARTY_addr,0x00280028);
+	SCALER_CTL.full = read(SCALER_CTL_addr,1024);
+}
 
 void parseFrame(unsigned index)
 {
@@ -146,8 +177,11 @@ void submit(const Submission& sub)
 	rc.fbClip.size = {r.clip[2]-r.clip[0]+1,r.clip[3]-r.clip[1]+1};
 	rc.fb_W_CTRL = FB_W_CTRL;
 	rc.fb_W_SOF1 = FB_W_SOF1;
-	rc.fb_W_LINESTRIDE = 160;
-	rc.scaler_ctl.full = 1024;
+	rc.fb_W_LINESTRIDE = FB_W_LINESTRIDE.stride;
+	rc.scaler_ctl = SCALER_CTL;
+	// A zero scale means no scaling for sizing, but would collapse the scissor.
+	if (!rc.scaler_ctl.vscalefactor)
+		rc.scaler_ctl.vscalefactor = 1024;
 	rc.fog_clamp_min = FOG_CLAMP_MIN;
 	rc.fog_clamp_max = FOG_CLAMP_MAX;
 	auto& bg = rc.global_param_op.front();
@@ -191,6 +225,8 @@ void loadSnapshot(Options& opt, Replay& replay, uint32_t& base)
 				&& snapshot.get("GPU0",i).size() == sizeof(Registers),"Wrong Dreamcast GPU pack region size");
 		auto n = snapshot.get("AUD0",i,true).size();
 		check(!n || n == 32768 || n == 32768+64*36,"Wrong AICA register chunk size");
+		const auto& mmio = snapshot.get("MMIO",i,true);
+		check(mmio.empty() || mmio.size() == mmioSize,"Wrong Dreamcast MMIO chunk size");
 		parseFrame(i);
 	}
 	auto& pads = snapshot.get("PADS",0,true);
@@ -202,6 +238,7 @@ void loadSnapshot(Options& opt, Replay& replay, uint32_t& base)
 
 void prepareSnapshotFrame(unsigned index)
 {
+	restoreVideo(index);
 	auto& video = snapshot.get("VRAM",index);
 	for (unsigned i = 0; i < video.size(); i += 4096)
 		VramLockedWriteOffset(i);

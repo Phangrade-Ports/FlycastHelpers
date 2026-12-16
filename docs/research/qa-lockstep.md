@@ -41,8 +41,12 @@ FlycastHelpers.exe --qa-headless --qa-export-dir replay --qa-load-snapshot scene
 The reader verifies the QASNAP01 directory and SHA-256 trailer before
 applying a Dreamcast tier 2 pack. Each zero-based region contains GPU0,
 8 MiB VRAM, 2 MiB ARAM and a FIFO of DCTA v1 or v2 submissions. A zero-pass
-submission holds the display. AUD0 may provide AICA registers and 64 envelope
-records. Replay uses the TA decoder and renderer and runs 735 AICA samples per
+submission holds the display. An optional 64 KiB MMIO chunk per region maps
+guest address 0x005f0000. Replay reads the framebuffer, sync, video output
+and scaler registers from the PVR block at offset 0x8000. Frames without
+MMIO default to 640×480 progressive RGB565 with no line doubling or scaling.
+AUD0 may provide AICA registers and 64 envelope records. Replay uses the TA
+decoder and renderer and runs 735 AICA samples per
 vblank. The pack omits initial voice sample cursors and full DSP history,
 so audio can differ for sustained notes. Input can be reported from PADS or
 an external recording. Recorded commands are fixed. The CPU and main RAM
@@ -68,5 +72,6 @@ and capture the current image without advancing time.
 A live load keeps the export timeline moving forward. For a new comparison
 starting at relative vblank 1, launch a new process with --qa-load-state.
 The control endpoint also retains the existing numbered slots.
-The integration test in tools/research/qa_lockstep_test.py takes the helper
-executable and a disc path and generates its own two-frame GPU fixture.
+The integration test in tools/research/qa_lockstep_test.py requires Pillow
+and takes the helper executable and a disc path. It generates two-frame GPU
+packs and checks the position of a diagonal strip on every scanline.

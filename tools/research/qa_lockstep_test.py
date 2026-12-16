@@ -1,6 +1,6 @@
 """Integration checks for a Windows QA build and a user-supplied Dreamcast disc.
 
-Run with python tools/research/qa_lockstep_test.py <helper.exe> <disc.cue>.
+Requires Pillow. Run with python tools/research/qa_lockstep_test.py <helper.exe> <disc.cue>.
 No game data is shipped with the synthetic two-frame GPU pack.
 """
 
@@ -14,8 +14,29 @@ import tempfile
 import time
 from pathlib import Path
 
+from PIL import Image
 
-def make_snapshot(path):
+
+def video_mmio(fb_r_ctrl, spg_control, scaler=1024):
+    mmio = bytearray(0x10000)
+    struct.pack_into("<I", mmio, 0x8044, fb_r_ctrl)
+    struct.pack_into("<I", mmio, 0x80D0, spg_control)
+    struct.pack_into("<I", mmio, 0x80F4, scaler)
+    return mmio
+
+
+def check_strip(path, doubled=False):
+    with Image.open(path) as image:
+        assert image.size == (640, 480)
+        rgb = image.convert("RGB").tobytes()
+    bg, red = b"\x00\x30\x60", b"\xff\x00\x00"
+    for y in range(480):
+        x = 16 + ((y + 1) // 2 if doubled else y)
+        expected = bg * x + red * 128 + bg * (640 - x - 128)
+        assert rgb[y * 1920 : (y + 1) * 1920] == expected, (path, y)
+
+
+def make_snapshot(path, video=()):
     def words(*values):
         return struct.pack(f"<{len(values)}I", *values)
 
@@ -29,11 +50,13 @@ def make_snapshot(path):
         + struct.pack("<9f", 0, 0, 0.001, 640, 0, 0.001, 0, 480, 0.001)
         + words(*([0xFF003060] * 3), 0, 0, 639, 479, 1, 640, 128, 0, 0, 0xFFFFFFFF)
     )
+    # The red strip advances one pixel per scanline from y=0 through y=479.
     ta = (
         words(0x80840002, 0xE0000000, 0x20800000, 0, 0, 0, 0, 0)
-        + point(100, 100)
-        + point(400, 100)
-        + point(250, 340, True)
+        + point(16, 0)
+        + point(144, 0)
+        + point(496, 480)
+        + point(624, 480, True)
         + bytes(32)
     )
     fifo = (
@@ -54,6 +77,7 @@ def make_snapshot(path):
         }
     ).encode()
     chunks = [("META", 0, meta)]
+    chunks.extend(("MMIO", i, data) for i, data in enumerate(video))
     for i in range(2):
         chunks.extend(
             [
@@ -175,7 +199,10 @@ def run(cmd, root):
         return root / name
 
     snap = root / "sample.qasnap"
-    make_snapshot(snap)
+    # The port's VGA mode with an unprogrammed scaler and then unit scale.
+    make_snapshot(
+        snap, [video_mmio(0x00800005, 0, scaler=0), video_mmio(0x00800005, 0)]
+    )
     pack = [
         "--qa-export",
         "all",
@@ -196,9 +223,25 @@ def run(cmd, root):
         assert len(passes) == 6 * i
         assert passes[1]["list_type"] == "opaque" and passes[1]["draws_in_pass"] == 2
         assert passes[1]["changed_pixels"] > 0
-        assert (folder / passes[-1]["png"]).read_bytes() == (
-            out / f"frames/frame_{i:06}.png"
-        ).read_bytes()
+        check_strip(folder / passes[1]["png"])
+        final = out / f"frames/frame_{i:06}.png"
+        check_strip(final)
+        assert (folder / passes[-1]["png"]).read_bytes() == final.read_bytes()
+    # With vclk_div clear, only the progressive frame is capped at 240 lines.
+    make_snapshot(snap, [video_mmio(5, 0), video_mmio(5, 0x10)])
+    modes = invoke("modes", *pack)
+    check_strip(modes / "frames/frame_000001.png", doubled=True)
+    check_strip(modes / "frames/frame_000002.png")
+    # A half-height source must not leak into a legacy frame without MMIO.
+    make_snapshot(snap, [video_mmio(0x00800005, 0, scaler=512)])
+    scaled = invoke("scaled", *pack)
+    check_strip(scaled / "frames/frame_000001.png", doubled=True)
+    check_strip(scaled / "frames/frame_000002.png")
+    make_snapshot(snap, [bytes(0x8000)])
+    invoke("short-mmio", *pack, fail=True)
+    make_snapshot(snap)
+    legacy = invoke("legacy", *pack)
+    check_strip(legacy / "frames/frame_000001.png")
     with snap.open("r+b") as f:
         f.seek(24)
         f.write(b"\xff")
