@@ -1,4 +1,5 @@
 #include "common.h"
+#include "research/qa_export_runtime.h"
 #include "hw/gdrom/gdromv3.h"
 #include "cfg/option.h"
 #include "stdclass.h"
@@ -328,6 +329,7 @@ u32 Disc::ReadSectors(u32 FAD, u32 count, u8* dst, u32 fmt, bool stopOnMiss, Loa
 		else {
 			WARN_LOG(GDROM, "ERROR: UNABLE TO CONVERT SECTOR. THIS IS FATAL. Format: %d Sector format: %d", fmt, secfmt);
 		}
+		if (fmt == 2048 && qa::headless()) qa::redirect(FAD, dst);
 		dst += fmt;
 		FAD++;
 	}

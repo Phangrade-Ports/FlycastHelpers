@@ -7,6 +7,7 @@
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
 #include "research/aica_observation.h"
+#include "research/qa_export_runtime.h"
 #include "research/gdrom_hardware_observation.h"
 #include "research/gdrom_observation.h"
 #include "research/maple_observation.h"
@@ -156,6 +157,10 @@ json registersJson()
 	json rBank = json::array();
 	for (int i = 0; i < 8; ++i)
 		rBank.push_back(context.r_bank[i]);
+	std::array<std::uint32_t, 16> xf;
+	std::array<std::array<std::uint32_t, 8>, 2> sq;
+	std::memcpy(xf.data(), context.xf, sizeof(xf));
+	std::memcpy(sq.data(), context.sq_buffer, sizeof(sq));
 	json fr = json::array();
 	for (int i = 0; i < 16; ++i)
 	{
@@ -169,7 +174,7 @@ json registersJson()
 		{"ssr", context.ssr}, {"spc", context.spc}, {"sgr", context.sgr}, {"dbr", context.dbr},
 		{"mach", context.mac.h}, {"macl", context.mac.l},
 		{"sr", context.sr.getFull()}, {"fpul", context.fpul}, {"fpscr", context.fpscr.full},
-		{"r", r}, {"r_bank", rBank}, {"fr_bits", fr},
+		{"r", r}, {"r_bank", rBank}, {"fr_bits", fr}, {"xf_bits", xf}, {"sq_bits", sq},
 	};
 }
 
@@ -238,6 +243,15 @@ ControlActions makeEmulatorActions(UiTaskQueue& uiTasks)
 		}, 30s);
 	};
 	actions.readMemory = readGuestMemory;
+	if (qa::headless()) actions.writeMemory = [&uiTasks](u32 addr, u32 width, u32 value) {
+		uiTasks.run([=] {
+			u32 physical = addr & 0x1fffffff;
+			if (!gameLoaded.load() || emu.running() || physical < 0x0c000000
+					|| physical - 0x0c000000 > RAM_SIZE - width)
+				throw std::invalid_argument("mem_write requires paused Dreamcast main RAM");
+			std::memcpy(&mem_b[physical - 0x0c000000], &value, width);
+		}, 5s);
+	};
 	actions.readRegisters = registersJson;
 	actions.recordStart = [](const std::string& path, const json& configJson) {
 		std::string error;
@@ -256,7 +270,7 @@ ControlActions makeEmulatorActions(UiTaskQueue& uiTasks)
 		armSh4PcCheckpointRuntime(pc, gateAddress, gateValue, [] { emu.stop(); });
 	};
 	actions.checkpointClear = [] { stopSh4PcCheckpointRuntime(); };
-	actions.requestExit = [] { mainui_stop(); };
+	actions.requestExit = [] { if (qa::headless()) qa::requestExit(); else mainui_stop(); };
 	return actions;
 }
 

@@ -13,7 +13,7 @@ constexpr int ProtocolVersion = 1;
 
 const char *const Commands[] = {
 	"capabilities", "status", "pause", "resume", "savestate", "loadstate",
-	"mem_read", "mem_dump", "regs", "record_start", "record_stop", "record_status",
+	"mem_read", "mem_write", "mem_dump", "regs", "record_start", "record_stop", "record_status",
 	"checkpoint_set", "checkpoint_clear", "exit",
 };
 
@@ -100,6 +100,17 @@ json dispatch(const std::string& command, const json& args, const ControlActions
 			actions.loadState(slot);
 		}
 		return json {{"slot", slot}};
+	}
+	if (command == "mem_write")
+	{
+		require(actions.writeMemory, "mem_write");
+		const auto addr = std::uint32_t(argUnsigned(args, "addr", UINT32_MAX, true));
+		const auto width = std::uint32_t(argUnsigned(args, "width", 4, false, 4));
+		if (width != 1 && width != 2 && width != 4)
+			throw std::invalid_argument("width must be 1, 2 or 4");
+		const auto value = argUnsigned(args, "value", (1ull << (width * 8)) - 1, true);
+		actions.writeMemory(addr, width, std::uint32_t(value));
+		return json {{"addr", addr}, {"len", width}};
 	}
 	if (command == "mem_read")
 	{

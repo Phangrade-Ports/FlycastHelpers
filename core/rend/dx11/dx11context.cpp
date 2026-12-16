@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "dx11context.h"
+#include "research/qa_export_runtime.h"
 #ifndef LIBRETRO
 #include "rend/osd.h"
 #ifdef USE_SDL
@@ -99,9 +100,14 @@ bool DX11Context::init(bool keepCurrentWindow)
 		D3D_FEATURE_LEVEL_10_1,
 		D3D_FEATURE_LEVEL_10_0,
 	};
+	// Hardware rasterization can vary by a few output bits across repeated QA runs.
+	if (qa::headless()) {
+		dxgiAdapter.reset();
+		allowTearing = false;
+	}
 	hr = D3D11CreateDevice(
 	    dxgiAdapter.get(), // High performance GPU, or fallback to use the default adapter.
-	    dxgiAdapter.get() == nullptr ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN, // D3D_DRIVER_TYPE_UNKNOWN is required when providing an adapter.
+	    qa::headless() ? D3D_DRIVER_TYPE_WARP : dxgiAdapter.get() == nullptr ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN, // D3D_DRIVER_TYPE_UNKNOWN is required when providing an adapter.
 	    nullptr,
 		D3D11_CREATE_DEVICE_BGRA_SUPPORT, // | D3D11_CREATE_DEVICE_DEBUG,
 	    featureLevels,

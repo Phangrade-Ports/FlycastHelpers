@@ -1474,6 +1474,21 @@ static void observeModifierPrimitives(TA_context& ctx,
 		observation.count = parameter.count;
 		observation.bounds = modifierBounds(ctx.rend, parameter.first,
 				parameter.count);
+		if (observation.bounds.available) {
+			auto append = [&](float x, float y, float z) {
+				research::PvrDecodedVertex vertex;
+				std::memcpy(&vertex.xBits, &x, sizeof(x));
+				std::memcpy(&vertex.yBits, &y, sizeof(y));
+				std::memcpy(&vertex.zBits, &z, sizeof(z));
+				observation.vertices.push_back(vertex);
+			};
+			for (u32 i = 0; i < parameter.count; ++i) {
+				const auto& t = ctx.rend.modtrig[parameter.first + i];
+				append(t.x0, t.y0, t.z0);
+				append(t.x1, t.y1, t.z1);
+				append(t.x2, t.y2, t.z2);
+			}
+		}
 		observation.parameterBlocks = parameter.researchParameterBlocks;
 		observation.vertexBlocks = parameter.researchVertexBlocks;
 		setPrimitiveIdentity(observation, ctx, renderPass);

@@ -2,6 +2,7 @@
 #include "types.h"
 #include "cfg/cfg.h"
 #include "sdl/sdl.h"
+#include "research/qa_export_runtime.h"
 #ifdef _WIN32
 #include <SDL_syswm.h>
 #endif
@@ -325,6 +326,7 @@ static std::shared_ptr<SDLMouse> getMouse(u32 mouseId)
 
 void input_sdl_handle()
 {
+	if (qa::headless()) return;
 	SDLGamepad::UpdateRumble();
 
 	SDL_Event event;
@@ -835,6 +837,11 @@ bool sdl_recreate_window(u32 flags)
 	flags |= SDL_WINDOW_FULLSCREEN;
 #endif
 
+	if (qa::headless()) {
+		flags &= ~(SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED);
+		flags |= SDL_WINDOW_HIDDEN;
+		window_fullscreen = window_maximized = false;
+	}
 	window = SDL_CreateWindow("Flycast", windowPos.x, windowPos.y,
 			windowPos.w * hdpiScaling, windowPos.h * hdpiScaling, flags);
 	if (window == nullptr)
@@ -967,7 +974,7 @@ void sdl_window_create()
 	try {
 		initRenderApi();
 	} catch (const FlycastException& e) {
-		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, i18n::T("Flycast Error"), e.what(), nullptr);
+		if (!qa::headless()) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, i18n::T("Flycast Error"), e.what(), nullptr);
 		throw;
 	}
 	// ImGui copy & paste

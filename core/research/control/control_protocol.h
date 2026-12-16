@@ -31,6 +31,7 @@ struct ControlActions
 	std::function<void(int slot)> saveState;
 	std::function<void(int slot)> loadState;
 	std::function<std::vector<std::uint8_t>(std::uint32_t address, std::uint32_t length)> readMemory;
+	std::function<void(std::uint32_t address, std::uint32_t width, std::uint32_t value)> writeMemory;
 	std::function<json()> readRegisters;
 	std::function<void(const std::string& path, const json& config)> recordStart;
 	std::function<void()> recordStop;

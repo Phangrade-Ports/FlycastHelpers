@@ -32,6 +32,7 @@
 #include "oslib/oslib.h"
 #include "stdclass.h"
 #include "cfg/cfg.h"
+#include "research/qa_export_runtime.h"
 #include "log/LogManager.h"
 #include "sdl/sdl.h"
 #include "emulator.h"
@@ -348,11 +349,20 @@ int main(int argc, char* argv[])
 	i18n::init();
 
 	reserveBottomMemory();
-	setupPath();
+	try {
+		qa::configure(argc, argv);
+		if (!qa::headless()) setupPath();
+		else SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+	} catch (const std::exception& e) {
+		fprintf(stderr, "QA setup: %s\n", e.what());
+		return 2;
+	}
 	findKeyboardLayout();
 
-	if (flycast_init(argc, argv) != 0)
+	if (flycast_init(argc, argv) != 0) {
+		if (qa::headless()) return 2;
 		die("Flycast initialization failed");
+	}
 
 #ifdef USE_BREAKPAD
 	nowide::stackstring nws;
@@ -369,21 +379,26 @@ int main(int argc, char* argv[])
 	os_InstallFaultHandler();
 
 	try {
-		mainui_loop();
+		if (qa::headless()) ret = qa::run();
+		else mainui_loop();
 	} catch (const std::exception& e) {
 		ERROR_LOG(BOOT, "mainui_loop error: %s", e.what());
 #ifndef TARGET_UWP
-		MessageBox(NULL, i18n::T("Flycast Error"), e.what(), MB_ICONSTOP | MB_OK);
+		if (qa::headless()) {
+			fprintf(stderr, "QA export: %s\n", e.what());
+			ret = 2;
+		} else MessageBox(NULL, i18n::T("Flycast Error"), e.what(), MB_ICONSTOP | MB_OK);
 #endif
 	} catch (...) {
 		ERROR_LOG(BOOT, "mainui_loop unknown exception");
+		ret = 2;
 	}
 
 	flycast_term();
 	os_UninstallFaultHandler();
 	WSACleanup();
 
-	return 0;
+	return qa::headless() ? ret : 0;
 }
 
 [[noreturn]] void os_DebugBreak()

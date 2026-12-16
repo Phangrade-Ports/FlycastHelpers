@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "emulator.h"
+#include "research/qa_export_runtime.h"
 #include "types.h"
 #include "stdclass.h"
 #include "cfg/option.h"
@@ -1126,6 +1127,10 @@ bool Emulator::render()
 
 void Emulator::vblank()
 {
+	if (qa::headless() && qa::vblank()) {
+		getSh4Executor()->Stop();
+		return;
+	}
 	EventManager::event(Event::VBlank);
 	runner.execTasks();
 	// Time out if a frame hasn't been rendered for 50 ms

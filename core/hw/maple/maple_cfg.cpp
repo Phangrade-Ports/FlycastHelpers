@@ -1,4 +1,5 @@
 #include "maple_cfg.h"
+#include "research/qa_export_runtime.h"
 #include "maple_helper.h"
 #include "maple_if.h"
 #include "hw/naomi/naomi_cart.h"
@@ -74,6 +75,7 @@ void MapleConfigMap::SetVibration(float power, float inclination, u32 duration_m
 
 void MapleConfigMap::GetInput(PlainJoystickState* pjs)
 {
+	if (qa::headless() && qa::getPad(playerNum(), *pjs)) return;
 	const MapleInputState& inputState = mapleInputState[playerNum()];
 
 	if (settings.platform.isConsole())

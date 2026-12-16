@@ -1,6 +1,7 @@
 #ifndef LIBRETRO
 #include "types.h"
 #include "emulator.h"
+#include "research/qa_export_runtime.h"
 #include "hw/mem/addrspace.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
@@ -103,7 +104,7 @@ int flycast_init(int argc, char* argv[])
 		i18n::reloadLanguage();
 		gui_init();
 		os_CreateWindow();
-		os_SetupInput();
+		if (!qa::headless()) os_SetupInput();
 
 		if(config::GDB)
 			debugger::init(config::GDBPort + config::loadInt("naomi", "BoardId"));
@@ -170,7 +171,7 @@ void flycast_term()
 	emu.term();
 	os_DestroyWindow();
 	gui_term();
-	os_TermInput();
+	if (!qa::headless()) os_TermInput();
 }
 
 bool dc_savestateAllowed() {
