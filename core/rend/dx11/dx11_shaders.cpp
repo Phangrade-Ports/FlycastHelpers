@@ -60,7 +60,10 @@ VertexOut main(in VertexIn vin)
 	VertexOut vo;
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
 #if DIV_POS_Z == 1
-	vo.pos /= vo.pos.z;
+	// 1/w is clamped before the divide. A HUD sprite can carry 1/w ~1.5e37 (Spawn), and above ~1e19 a hardware
+	// GPU's perspective interpolation loses the polygon (w^2 leaves the float range; WARP keeps it). The port
+	// caps 1/w at the same 1e18 (PVR_DEPTH_TOP): such sprites stay in front, scene depths are far below it.
+	vo.pos /= min(vo.pos.z, 1e18f);
 	vo.pos.z = vo.pos.w;
 #endif
 	vo.col = vin.col;
@@ -111,7 +114,10 @@ VertexOut main(in VertexIn vin)
 	VertexOut vo;
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
 #if DIV_POS_Z == 1
-	vo.pos /= vo.pos.z;
+	// 1/w is clamped before the divide. A HUD sprite can carry 1/w ~1.5e37 (Spawn), and above ~1e19 a hardware
+	// GPU's perspective interpolation loses the polygon (w^2 leaves the float range; WARP keeps it). The port
+	// caps 1/w at the same 1e18 (PVR_DEPTH_TOP): such sprites stay in front, scene depths are far below it.
+	vo.pos /= min(vo.pos.z, 1e18f);
 	vo.pos.z = vo.pos.w;
 	vo.uv = float4(0.f, 0.f, 0.f, vo.pos.w);
 #else

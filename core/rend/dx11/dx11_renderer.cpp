@@ -714,7 +714,7 @@ void DX11Renderer::setRenderState(const PolyParam *gp, bool tap)
 			linearFiltering = false;
 		else
 			linearFiltering = true;
-        auto sampler = samplers->getSampler(linearFiltering, gp->tsp.ClampU, gp->tsp.ClampV, gp->tsp.FlipU, gp->tsp.FlipV, Type == ListType_Punch_Through);
+        auto sampler = samplers->getPolySampler(linearFiltering, gp->tsp, Type == ListType_Punch_Through);
         deviceContext->PSSetSamplers(0, 1, &sampler.get());
 	}
 
@@ -987,7 +987,7 @@ void DX11Renderer::drawModVols(int first, int count)
 			sh4_sched_now64());
 }
 
-void DX11Renderer::dumpPass(const char *list, unsigned pass)
+void DX11Renderer::dumpPass(const char *list, unsigned pass, ID3D11Texture2D *texture)
 {
 	const unsigned draws = passDraws; // Count actual submissions, including sorted draws.
 	passDraws = 0;
@@ -995,7 +995,8 @@ void DX11Renderer::dumpPass(const char *list, unsigned pass)
 		return;
 	int w, h;
 	std::vector<u8> rgb;
-	auto *texture = rendContext->isRTT ? rttTexture.get() : fbTex.get();
+	if (!texture)
+		texture = rendContext->isRTT ? rttTexture.get() : fbTex.get();
 	if (!texture || !readTarget(texture, rgb, w, h))
 		throw RendererException("QA pass readback failed");
 	qa::passImage(list, pass, draws, rendContext->fb_W_SOF1 & VRAM_MASK,
@@ -1010,7 +1011,9 @@ void DX11Renderer::dumpChannels(const char *list, unsigned frame, const Draw& dr
 	{
 		channelDump = std::make_unique<ChannelDump>();
 		channelDump->frame = frame;
-		createDepthTexAndView(channelDump->depth, channelDump->depthView, width, height);
+		D3D11_TEXTURE2D_DESC depthDesc;
+		depthTex->GetDesc(&depthDesc);
+		createDepthTexAndView(channelDump->depth, channelDump->depthView, width, height, depthDesc.Format);
 		D3D11_BUFFER_DESC desc{};
 		desc.ByteWidth = 16;
 		desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -1033,11 +1036,13 @@ void DX11Renderer::dumpChannels(const char *list, unsigned frame, const Draw& dr
 		// Start every mode with the real pass-entry depth/stencil. Allow the
 		// original per-draw depth writes on this private copy only.
 		deviceContext->CopyResource(dump.depth, depthTex);
-		deviceContext->OMSetRenderTargets(1, &target.view.get(), dump.depthView);
+		deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(1, &target.view.get(), dump.depthView,
+				0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
 		const UINT mode[4] = { i + 1 };
 		deviceContext->UpdateSubresource(dump.mode, 0, nullptr, mode, 0, 0);
 		draw(true);
-		deviceContext->OMSetRenderTargets(1, &fbRenderTarget.get(), depthTexView);
+		deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(1, &fbRenderTarget.get(), depthTexView,
+				0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
 		int w, h;
 		std::vector<u8> rgb;
 		if (!readTarget(target.texture, rgb, w, h))
@@ -1046,6 +1051,25 @@ void DX11Renderer::dumpChannels(const char *list, unsigned frame, const Draw& dr
 	}
 	ID3D11Buffer *none = nullptr;
 	deviceContext->PSSetConstantBuffers(2, 1, &none);
+}
+
+// OIT uses the same isolated channel shaders, with a private copy of its D32 depth.
+void DX11Renderer::dumpListChannels(const char *list, u32 type, int first, int count, bool sorted)
+{
+	if (unsigned frame = qa::channelFrame(list))
+	{
+		deviceContext->IASetInputLayout(mainInputLayout);
+		dumpChannels(list, frame, [&](bool tap) {
+			if (type == ListType_Opaque)
+				drawList<ListType_Opaque, false>(rendContext->global_param_op, first, count, tap);
+			else if (type == ListType_Punch_Through)
+				drawList<ListType_Punch_Through, false>(rendContext->global_param_pt, first, count, tap);
+			else if (sorted)
+				drawList<ListType_Translucent, true>(rendContext->global_param_tr, first, count, tap);
+			else
+				drawList<ListType_Translucent, false>(rendContext->global_param_tr, first, count, tap);
+		});
+	}
 }
 
 void DX11Renderer::drawStrips()

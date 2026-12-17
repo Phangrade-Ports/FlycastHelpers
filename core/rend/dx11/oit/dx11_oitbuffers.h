@@ -101,11 +101,59 @@ public:
 			WARN_LOG(RENDERER, "A-buffer texture UAV creation failed: %x", hr);
 	}
 
+	// A QA frame is invalid if either the shared node pool or a local sort
+	// array overflowed. Read both conditions back once per resolve.
+	void enableOverflowCheck()
+	{
+		D3D11_BUFFER_DESC desc{};
+		desc.ByteWidth = 2 * sizeof(UINT);
+		desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+		view.Format = DXGI_FORMAT_R32_UINT;
+		view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+		view.Buffer.NumElements = 2;
+		if (!pixelsBufferView || FAILED(device->CreateBuffer(&desc, nullptr, &stats.get()))
+				|| FAILED(device->CreateUnorderedAccessView(stats, &view, &statsView.get())))
+			throw RendererException("QA OIT buffer creation failed");
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.BindFlags = 0;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (FAILED(device->CreateBuffer(&desc, nullptr, &readback.get())))
+			throw RendererException("QA OIT readback creation failed");
+	}
+
+	void checkOverflow()
+	{
+		if (!statsView)
+			return;
+		deviceContext->CopyStructureCount(stats, sizeof(UINT), pixelsBufferView);
+		deviceContext->CopyResource(readback, stats);
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (FAILED(deviceContext->Map(readback, 0, D3D11_MAP_READ, 0, &mapped)))
+			throw RendererException("QA OIT readback failed");
+		const UINT *data = static_cast<const UINT *>(mapped.pData);
+		const bool layersExceeded = data[0] != 0;
+		const UINT nodes = data[1];
+		deviceContext->Unmap(readback, 0);
+		D3D11_BUFFER_DESC desc;
+		pixelsBuffer->GetDesc(&desc);
+		if (layersExceeded || nodes > desc.ByteWidth / desc.StructureByteStride)
+			throw RendererException(layersExceeded ? "QA OIT layer limit exceeded" : "QA OIT pixel buffer exhausted");
+	}
+
 	void bind()
 	{
-		ID3D11UnorderedAccessView *uavs[] { pixelsBufferView, abufferPointersView };
-		UINT initialCounts[] { 0, (UINT)-1 };
-		deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, std::size(uavs), uavs, initialCounts);
+		if (statsView)
+		{
+			if (!abufferPointersView)
+				throw RendererException("QA OIT head buffer creation failed");
+			const UINT zero[4]{};
+			deviceContext->ClearUnorderedAccessViewUint(statsView, zero);
+		}
+		ID3D11UnorderedAccessView *uavs[] { pixelsBufferView, abufferPointersView, statsView };
+		UINT initialCounts[] { 0, (UINT)-1, (UINT)-1 };
+		deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+				nullptr, nullptr, 1, statsView ? 3 : 2, uavs, initialCounts);
 	}
 
 	void term()
@@ -116,6 +164,9 @@ public:
 		abufferPointersTex.reset();
 		pixelsBufferView.reset();
 		pixelsBuffer.reset();
+		statsView.reset();
+		stats.reset();
+		readback.reset();
 		deviceContext.reset();
 		device.reset();
 	}
@@ -127,6 +178,8 @@ private:
 	ComPtr<ID3D11DeviceContext> deviceContext;
 	ComPtr<ID3D11Texture2D> abufferPointersTex;
 	ComPtr<ID3D11UnorderedAccessView> abufferPointersView;
+	ComPtr<ID3D11Buffer> stats, readback;
+	ComPtr<ID3D11UnorderedAccessView> statsView;
 	ComPtr<ID3D11Buffer> pixelsBuffer;
 	ComPtr<ID3D11UnorderedAccessView> pixelsBufferView;
 };

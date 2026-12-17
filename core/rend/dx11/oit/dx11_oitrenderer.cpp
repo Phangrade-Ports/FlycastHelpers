@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "types.h"
+#include "research/qa_export_runtime.h"
 #include "hw/pvr/Renderer_if.h"
 #include <d3d11.h>
 #include "../dx11context.h"
@@ -26,7 +27,6 @@
 #include "dx11_oitshaders.h"
 #include "../dx11_renderstate.h"
 #include "dx11_oitbuffers.h"
-#include "dx11_oitshaders.h"
 
 const D3D11_INPUT_ELEMENT_DESC MainLayout[]
 {
@@ -78,6 +78,8 @@ struct DX11OITRenderer : public DX11Renderer
 		shaders.init(device, DX11Context::Instance()->getCompiler());
 		buffers.init(device, deviceContext);
 		pixelBufferSize = config::PixelBufferSize;
+		if (qa::headless())
+			buffers.enableOverflowCheck();
 		ComPtr<ID3DBlob> blob = shaders.getVertexShaderBlob();
 		mainInputLayout.reset();
 		success = SUCCEEDED(device->CreateInputLayout(MainLayout, std::size(MainLayout), blob->GetBufferPointer(), blob->GetBufferSize(), &mainInputLayout.get())) && success;
@@ -305,7 +307,7 @@ struct DX11OITRenderer : public DX11Renderer
 					linearFiltering = false;
 				else
 					linearFiltering = true;
-		        auto sampler = samplers->getSampler(linearFiltering, tsp.ClampU, tsp.ClampV, tsp.FlipU, tsp.FlipV, Type == ListType_Punch_Through);
+		        auto sampler = samplers->getPolySampler(linearFiltering, tsp, Type == ListType_Punch_Through);
 		        deviceContext->PSSetSamplers(slot, 1, &sampler.get());
 			}
 		}
@@ -357,6 +359,8 @@ struct DX11OITRenderer : public DX11Renderer
 				}
 				setRenderState<Type, SortingEnabled, pass>(params, (int)((params - &gply[0]) << 17) - firstVertexIdx);
 				deviceContext->DrawIndexed(params->count, params->first, 0);
+				if (pass != DX11OITShaders::Depth)
+					++passDraws;
 			}
 
 			params++;
@@ -419,12 +423,19 @@ struct DX11OITRenderer : public DX11Renderer
 						// XOR'ing (closed volume)
 						deviceContext->OMSetDepthStencilState(depthStencilStates.getMVState(DepthStencilStates::Xor), 0);
 				}
+				if (qa::headless())
+				{
+					Rect clip;
+					setTileClip(param.tileclip, clip);
+				}
 				setCullMode(param.isp.CullMode);
+				++passDraws;
 				deviceContext->Draw(param.count * 3, param.first * 3);
 			}
 
 			if (mv_mode == 1 || mv_mode == 2)
 			{
+				++passDraws;
 				// Sum the area
 				if (Transparent)
 					deviceContext->PSSetShader(shaders.getTrModVolShader(mv_mode == 1 ? DepthStencilStates::Inclusion : DepthStencilStates::Exclusion), nullptr, 0);
@@ -465,6 +476,7 @@ struct DX11OITRenderer : public DX11Renderer
 
 		deviceContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 		deviceContext->Draw(4, 0);
+		buffers.checkOverflow();
 	}
 
 	void drawStrips()
@@ -519,6 +531,9 @@ struct DX11OITRenderer : public DX11Renderer
 		}
 
 		buffers.bind();
+		const bool capture = qa::dumpingPasses();
+		if (capture)
+			dumpPass(nullptr);
 		deviceContext->ClearDepthStencilView(depthTexView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
 		deviceContext->ClearDepthStencilView(depthStencilView2, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 0);
 		if (rendContext->clearFramebuffer && !rendContext->isRTT)
@@ -527,7 +542,18 @@ struct DX11OITRenderer : public DX11Renderer
 			VO_BORDER_COL.getRGBColor(colors);
 			colors[3] = 1.f;
 			deviceContext->ClearRenderTargetView(opaqueRenderTarget, colors);
+			if (qa::headless())
+				deviceContext->ClearRenderTargetView(fbRenderTarget, colors);
 		}
+		else if (qa::headless() && !rendContext->isRTT)
+		{
+			// A second viewport starts with the previous resolved image, including TR.
+			ComPtr<ID3D11Resource> previous;
+			fbRenderTarget->GetResource(&previous.get());
+			deviceContext->CopyResource(opaqueTex, previous);
+		}
+		if (capture)
+			dumpPass("bg_clear", 0, opaqueTex);
 
 		RenderPass previous_pass {};
 		const int render_pass_count = (int)rendContext->render_passes.size();
@@ -555,7 +581,31 @@ struct DX11OITRenderer : public DX11Renderer
 
 			drawList<ListType_Opaque, false, DX11OITShaders::Depth>(rendContext->global_param_op, previous_pass.op_count, op_count);
 			drawList<ListType_Punch_Through, false, DX11OITShaders::Depth>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
+			passDraws = 0;
 			drawModVols<false>(previous_pass.mvo_count, mvo_count, rendContext->global_param_mvo.data());
+			const unsigned volumeDraws = passDraws;
+			passDraws = 0;
+
+			// OIT applies the stencil during color shading. Preserve the QA
+			// pre-volume stages by shading without it on private targets.
+			if (capture && mvo_count)
+			{
+				ComPtr<ID3D11Texture2D> color, depth;
+				ComPtr<ID3D11RenderTargetView> target;
+				ComPtr<ID3D11DepthStencilView> depthTarget;
+				createTexAndRenderTarget(color, target, width, height);
+				createDepthTexAndView(depth, depthTarget, width, height, DXGI_FORMAT_R32G8X24_TYPELESS);
+				if (!target || !depthTarget)
+					throw RendererException("QA pre-volume target creation failed");
+				deviceContext->CopyResource(color, opaqueTex);
+				deviceContext->CopyResource(depth, depthTex);
+				deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(1, &target.get(), depthTarget,
+						0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+				drawList<ListType_Opaque, false, DX11OITShaders::Color>(rendContext->global_param_op, previous_pass.op_count, op_count);
+				dumpPass("opaque", render_pass, color);
+				drawList<ListType_Punch_Through, false, DX11OITShaders::Color>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
+				dumpPass("punch_through", render_pass, color);
+			}
 
 			//
 			// PASS 2: Render OP and PT to opaque render target
@@ -563,8 +613,28 @@ struct DX11OITRenderer : public DX11Renderer
 			deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(1, &opaqueRenderTarget.get(), depthTexView, 0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
 		    deviceContext->PSSetShaderResources(4, 1, &stencilView.get());
 
+			auto channels = [&](const char *list, u32 type, int first, int count) {
+				if (!capture || !qa::channelFrame(list))
+					return;
+				dumpListChannels(list, type, first, count, current_pass.autosort);
+				deviceContext->IASetInputLayout(mainInputLayout);
+				deviceContext->OMSetRenderTargetsAndUnorderedAccessViews(1, &opaqueRenderTarget.get(), depthTexView,
+						0, D3D11_KEEP_UNORDERED_ACCESS_VIEWS, nullptr, nullptr);
+			};
+			channels("opaque", ListType_Opaque, previous_pass.op_count, op_count);
 			drawList<ListType_Opaque, false, DX11OITShaders::Color>(rendContext->global_param_op, previous_pass.op_count, op_count);
+			if (capture && !mvo_count)
+				dumpPass("opaque", render_pass, opaqueTex);
+			channels("punch_through", ListType_Punch_Through, previous_pass.pt_count, pt_count);
 			drawList<ListType_Punch_Through, false, DX11OITShaders::Color>(rendContext->global_param_pt, previous_pass.pt_count, pt_count);
+			if (capture)
+			{
+				if (!mvo_count)
+					dumpPass("punch_through", render_pass, opaqueTex);
+				passDraws = volumeDraws;
+				dumpPass("modvol", render_pass, opaqueTex);
+			}
+			channels("translucent", ListType_Translucent, previous_pass.tr_count, tr_count);
 		    deviceContext->PSSetShaderResources(4, 1, &nullView);
 
 			//
@@ -618,6 +688,10 @@ struct DX11OITRenderer : public DX11Renderer
 				}
 
 				renderABuffer(false);
+				if (qa::headless())
+					buffers.bind(); // All lists were resolved. Reuse the full pool next pass.
+				if (capture)
+					dumpPass("translucent", render_pass, multipassTex);
 				std::swap(opaqueTex, multipassTex);
 				std::swap(opaqueRenderTarget, multipassRenderTarget);
 				std::swap(opaqueTextureView, multipassTextureView);
@@ -635,6 +709,11 @@ struct DX11OITRenderer : public DX11Renderer
 		// PASS 4: Render a-buffers to screen
 		//
 		renderABuffer(true);
+		if (capture)
+		{
+			dumpPass("translucent", render_pass_count - 1);
+			dumpPass(rendContext->isRTT ? "rtt" : "present", render_pass_count);
+		}
 	}
 
 	bool Render() override

@@ -135,12 +135,15 @@ protected:
 	bool dithering = false;
 	rend_context *rendContext;
 
+	unsigned passDraws = 0;
+	void dumpPass(const char *list, unsigned pass = 0, ID3D11Texture2D *texture = nullptr);
+	void dumpListChannels(const char *list, u32 type, int first, int count, bool sorted);
+
 private:
 	void prepareRttRenderTarget(u32 texAddress);
 	void setBaseScissor();
 	void drawStrips();
 	bool readTarget(ID3D11Texture2D *texture, std::vector<u8>& data, int& w, int& h);
-	void dumpPass(const char *list, unsigned pass = 0);
 	struct ChannelDump {
 		struct Target {
 			ComPtr<ID3D11Texture2D> texture;
@@ -155,7 +158,6 @@ private:
 	std::unique_ptr<ChannelDump> channelDump;
 	template <typename Draw>
 	void dumpChannels(const char *list, unsigned frame, const Draw& draw);
-	unsigned passDraws = 0;
 	template <u32 Type, bool SortingEnabled>
 	void drawList(const std::vector<PolyParam>& gply, int first, int count, bool tap);
 	template <u32 Type, bool SortingEnabled>

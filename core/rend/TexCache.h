@@ -124,7 +124,10 @@ public:
 
 	bool IsMipmapped()
 	{
-		return tcw.MipMapped != 0 && tcw.ScanOrder == 0 && config::UseMipmaps;
+		// Palette textures are always twiddled: their TCW bit 26 is a palette selector bit, not the scan order
+		// (ComputeHash already treats it so). Testing it dropped the mip chain of PAL8 textures using an odd
+		// selector, and their minified draws sampled level 0 (Vigilante 8 2nd Offense terrain).
+		return tcw.MipMapped != 0 && (tcw.ScanOrder == 0 || IsPaletted()) && config::UseMipmaps;
 	}
 
 	const char* GetPixelFormatName()

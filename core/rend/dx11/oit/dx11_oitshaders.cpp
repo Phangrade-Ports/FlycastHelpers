@@ -19,6 +19,7 @@
 #include "dx11_oitshaders.h"
 #include "../dx11context.h"
 #include "../dx11_naomi2.h"
+#include "research/qa_export_runtime.h"
 
 extern const char * const PixelShaderCommon;
 
@@ -74,7 +75,10 @@ VertexOut main(in VertexIn vin)
 	VertexOut vo;
 	vo.pos = mul(transMatrix, float4(vin.pos.xyz, 1.f));
 #if DIV_POS_Z == 1
-	vo.pos /= vo.pos.z;
+	// 1/w is clamped before the divide. A HUD sprite can carry 1/w ~1.5e37 (Spawn), and above ~1e19 a hardware
+	// GPU's perspective interpolation loses the polygon (w^2 leaves the float range; WARP keeps it). The port
+	// caps 1/w at the same 1e18 (PVR_DEPTH_TOP): such sprites stay in front, scene depths are far below it.
+	vo.pos /= min(vo.pos.z, 1e18f);
 	vo.pos.z = vo.pos.w;
 #endif
 	vo.col = vin.col;
@@ -509,6 +513,9 @@ float modifierVolume(in MVPixel inpix) : SV_Depth
 static const char OITFinalShaderSource[] = R"(
 #include "oit_header.hlsl"
 
+#if QA_CHECK_LAYERS
+RWBuffer<uint> qaOverflow : register(u3);
+#endif
 Texture2D opaqueTex : register(t0);
 sampler opaqueSampler : register(s0);
 
@@ -536,6 +543,10 @@ int fillAndSortFragmentArray(in uint2 coords, out uint pixel_list[MAX_PIXELS_PER
 		pixel_list[j + 1] = idx;
 		idx = Pixels[idx].next;
 	}
+#if QA_CHECK_LAYERS
+	if (idx != EOL)
+		InterlockedOr(qaOverflow[0], 1u);
+#endif
 	// Reset pointer
 	abufferPointers[coords] = EOL;
 
@@ -966,6 +977,7 @@ const ComPtr<ID3D11PixelShader>& DX11OITShaders::getFinalShader(bool dithering)
 		{
 			{ "MAX_PIXELS_PER_FRAGMENT", maxLayers.c_str() },
 			{ "DITHERING", MacroValues[dithering] },
+			{ "QA_CHECK_LAYERS", MacroValues[qa::headless()] },
 			{ }
 		};
 		finalShaders[dithering] = compilePS(OITFinalShaderSource, "main", macros);

@@ -100,14 +100,15 @@ bool DX11Context::init(bool keepCurrentWindow)
 		D3D_FEATURE_LEVEL_10_1,
 		D3D_FEATURE_LEVEL_10_0,
 	};
-	// Hardware rasterization can vary by a few output bits across repeated QA runs.
-	if (qa::headless()) {
+	// Keep machine-state QA deterministic on WARP. GPU packs need hardware OIT.
+	const bool warp = qa::headless() && config::RendererType != RenderType::DirectX11_OIT;
+	if (warp)
 		dxgiAdapter.reset();
+	if (qa::headless())
 		allowTearing = false;
-	}
 	hr = D3D11CreateDevice(
 	    dxgiAdapter.get(), // High performance GPU, or fallback to use the default adapter.
-	    qa::headless() ? D3D_DRIVER_TYPE_WARP : dxgiAdapter.get() == nullptr ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN, // D3D_DRIVER_TYPE_UNKNOWN is required when providing an adapter.
+	    warp ? D3D_DRIVER_TYPE_WARP : dxgiAdapter.get() == nullptr ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_UNKNOWN, // D3D_DRIVER_TYPE_UNKNOWN is required when providing an adapter.
 	    nullptr,
 		D3D11_CREATE_DEVICE_BGRA_SUPPORT, // | D3D11_CREATE_DEVICE_DEBUG,
 	    featureLevels,

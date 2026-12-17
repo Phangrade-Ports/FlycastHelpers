@@ -36,7 +36,7 @@ def check_strip(path, doubled=False):
         assert rgb[y * 1920 : (y + 1) * 1920] == expected, (path, y)
 
 
-def make_snapshot(path, video=(), translucent=False):
+def make_snapshot(path, video=(), translucent=False, split=False, shadow=False, layers=1):
     def words(*values):
         return struct.pack(f"<{len(values)}I", *values)
 
@@ -45,37 +45,67 @@ def make_snapshot(path, video=(), translucent=False):
             "<I3f4I", 0xF0000000 if end else 0xE0000000, x, y, z, 0, 0, color, 0
         )
 
-    regs = (
-        bytes(268)
-        + struct.pack("<9f", 0, 0, 0.001, 640, 0, 0.001, 0, 480, 0.001)
-        + words(*([0xFF003060] * 3), 0, 0, 639, 479, 1, 640, 128, 0, 0, 0xFFFFFFFF)
-    )
-    # The red strip advances one pixel per scanline from y=0 through y=479.
-    ta = (
-        words(0x80840002, 0xE0000000, 0x20800000, 0, 0, 0, 0, 0)
-        + point(16, 0)
-        + point(144, 0)
-        + point(496, 480)
-        + point(624, 480, True)
-        + bytes(32)
-    )
+    def registers(top, opens_frame):
+        # Toy Commander stores the diagonal first. A duplicate fourth corner
+        # leaves the upper left of this background uncovered.
+        xy = ((0, 480), (640, 0), (640, 480)) if shadow else ((0, 0), (640, 0), (0, 480))
+        return (
+            bytes(268)
+            + b"".join(struct.pack("<3f", x, y, 0.001) for x, y in xy)
+            + words(*([0xFF003060] * 3), 0, top, 639, 479, opens_frame, 640, 128, 0, 0, 0xFFFFFFFF)
+        )
+
+    def submission(regs, ta, tr=b""):
+        tr_volume = b""
+        if shadow:
+            # A single final inclusion triangle nearer than the blue receiver.
+            tr_volume = (
+                words(0x83820040, 0x20000000, 0, 0, 0, 0, 0, 0)
+                + struct.pack("<I9f24x", 0xF0000000, 0, 0, 0.4, 640, 0, 0.4, 0, 480, 0.4)
+                + bytes(32)
+            )
+        return (
+            b"DCTA"
+            + words(2, 43, 1)
+            + regs
+            + bytes(4100)
+            + words(int(shadow or layers > 1), 1, len(ta), 0, len(tr), len(tr_volume), 0)
+            + ta
+            + tr
+            + tr_volume
+        )
+
+    # The strip advances one pixel per scanline from y=0 through y=479.
+    def strip(pcw, color):
+        return (
+            words(pcw, 0xE0000000, 0x20800000, 0, 0, 0, 0, 0)
+            + point(16, 0, color=color)
+            + point(144, 0, color=color)
+            + point(496, 480, color=color)
+            + point(624, 480, True, color=color)
+            + bytes(32)
+        )
+
+    ta = strip(0x80840002, 0xFFFF0000)
     # Half-alpha blue behind the strip, in front of the background. GEQUAL
     # should leave a black hole in every isolated translucent channel.
     tr = b""
-    if translucent:
-        tr = words(0x82840002, 0xC0000000, 0x94900000, 0, 0, 0, 0, 0)
-        for x, y in ((0, 0), (640, 0), (0, 480), (640, 480)):
+    if translucent or shadow or layers > 1:
+        tr = words(0x82840082 if shadow else 0x82840002, 0xC0000000, 0x94900000, 0, 0, 0, 0, 0)
+        # Keep the layer-limit stress case local to an 8x8 patch.
+        w, h = (8, 8) if layers > 1 else (640, 480)
+        for x, y in ((0, 0), (w, 0), (0, h), (w, h)):
             tr += point(x, y, bool(x and y), 0.25, 0x800000FF)
-        tr += bytes(32)
-    fifo = (
-        b"DCTA"
-        + words(2, 43, 1)
-        + regs
-        + bytes(4100)
-        + words(0, 1, len(ta), 0, len(tr), 0, 0)
-        + ta
-        + tr
-    )
+        tr = tr * layers + bytes(32)
+    regs = registers(0, 1)
+    fifo = submission(regs, ta, tr)
+    second = fifo
+    if split:
+        # The second strip is green. Its user tile starts at y=224, but
+        # framebuffer writes start at y=241, leaving row 240 untouched.
+        green = words(0x20000000, 0, 0, 0, 0, 7, 19, 14)
+        green += strip(0x80860002, 0xFF00FF00)
+        second = submission(registers(241, 0), green)
     meta = json.dumps(
         {
             "schema": "phangrade.qa_snapshot.v1",
@@ -94,7 +124,7 @@ def make_snapshot(path, video=(), translucent=False):
                 ("VRAM", i, bytes(8388608)),
                 ("ARAM", i, bytes(2097152)),
                 ("AUD0", i, bytes(32768 + 64 * 36)),
-                ("FIFO", i, fifo * (1 + i)),
+                ("FIFO", i, fifo + (second if i else b"")),
             ]
         )
     data = bytearray(64 + 32 * len(chunks))
@@ -253,6 +283,8 @@ def run(cmd, root):
     meta = json.loads((out / "meta.json").read_text())
     assert meta["complete"] and meta["snapshot_base_vblank"] == 42
     assert meta["audio_total_frames"] == 1470
+    assert meta["gpu_backend"] == "d3d11_oit_hidden"
+    assert meta["oit"] == {"layers": 256, "buffer_bytes": 2**31, "modifier_volumes": True}
     for i in (1, 2):
         folder = out / f"passes/frame_{i:06}"
         passes = json.loads((folder / "passes.json").read_text())["passes"]
@@ -278,6 +310,29 @@ def run(cmd, root):
     make_snapshot(snap)
     legacy = invoke("legacy", *pack)
     check_strip(legacy / "frames/frame_000001.png")
+    make_snapshot(snap, split=True)
+    split = invoke("split", *pack)
+    with Image.open(split / "frames/frame_000002.png") as image:
+        image = image.convert("RGB")
+        for y in range(480):
+            expected = (255, 0, 0) if y < 241 else (0, 255, 0)
+            assert image.getpixel((16 + y, y)) == expected, y
+    make_snapshot(snap, shadow=True)
+    shadow = invoke("shadow", *pack)
+    check_strip(shadow / "passes/frame_000001/pass_01.png")
+    with Image.open(shadow / "frames/frame_000001.png") as image:
+        image = image.convert("RGB")
+        # Identical background and half-alpha blue, inside vs outside the volume.
+        assert image.getpixel((200, 40)) == (0, 24, 112)
+        assert image.getpixel((600, 100)) == (0, 24, 176)
+        assert image.getpixel((80, 40)) == (255, 0, 0)
+    make_snapshot(snap, layers=256)
+    limit = invoke("layer-limit", *pack)
+    with Image.open(limit / "frames/frame_000001.png") as image:
+        assert image.convert("RGB").getpixel((1, 1)) == (0, 0, 255)
+    make_snapshot(snap, layers=257)
+    overflow = invoke("layer-overflow", *pack, fail=True)
+    assert not json.loads((overflow / "meta.json").read_text())["complete"]
     check_channels(invoke, root, snap, pack)
     with snap.open("r+b") as f:
         f.seek(24)
@@ -328,5 +383,6 @@ if __name__ == "__main__":
             Path(tmp),
         )
     print(
-        "PASS GPU pack replay, channel dumps, checksum rejection, paused controls and state round trip"
+        "PASS GPU pack replay, split clipping, OIT shadows and layer limits, "
+        "channel dumps, checksum rejection, paused controls and state round trip"
     )

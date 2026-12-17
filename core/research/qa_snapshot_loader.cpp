@@ -196,8 +196,16 @@ void submit(const Submission& sub)
 		v.z = std::max(r.xyz[i][2],1e-11f);
 		memcpy(v.col,&r.argb[i],4);
 	}
-	rc.verts[3] = rc.verts[2];
-	rc.verts[3].x = rc.verts[1].x;
+	// DCTA may store any three corners of the background rectangle. Put
+	// the diagonal at strip indices 1 and 2, keeping each vertex's Z/color.
+	auto *v = rc.verts.data();
+	if (v[0].x != v[1].x && v[0].y != v[1].y)
+		std::swap(v[0], v[2]);
+	else if (v[0].x != v[2].x && v[0].y != v[2].y)
+		std::swap(v[0], v[1]);
+	v[3] = v[2];
+	v[3].x = v[1].x + v[2].x - v[0].x;
+	v[3].y = v[1].y + v[2].y - v[0].y;
 	++FrameCount;
 	renderer->Process(&ctx);
 	check(renderer->Render(),"DCTA render failed");

@@ -234,14 +234,6 @@ TileClipping TransformMatrix::getTileClip(u32 val, Rect& clipRect)
 	glm::vec4 clip_end(cex, cey, 0, 1);
 	clip_start = viewportMatrix * clip_start;
 	clip_end = viewportMatrix * clip_end;
-	clipRect = { clip_start.xy(), clip_end.xy() - clip_start.xy() };
-	clipRect.size.x++;
-	clipRect.size.y = std::abs(clipRect.size.y) + 1;
-	if (tileClippingMode == TileClipping::Outside)
-	{
-		Rect base = getBaseScissor();
-		clipRect = intersect(clipRect, base);
-	}
 	csx = clip_start[0];
 	csy = clip_start[1];
 	cey = clip_end[1];
@@ -250,6 +242,10 @@ TileClipping TransformMatrix::getTileClip(u32 val, Rect& clipRect)
 		glm::ivec2(std::max(0, (int)std::round(csx)), std::max(0, (int)std::round(std::min(csy, cey)))),
 		glm::ivec2(std::max(0, (int)std::round(cex - csx)), std::max(0, (int)std::round(std::abs(cey - csy))))
 	};
+	// Intersect in framebuffer pixels, after rounding and handling inverted Y.
+	// A user tile may straddle the edge of the framebuffer write clip.
+	if (tileClippingMode == TileClipping::Outside)
+		clipRect = intersect(clipRect, getBaseScissor());
 	return tileClippingMode;
 }
 

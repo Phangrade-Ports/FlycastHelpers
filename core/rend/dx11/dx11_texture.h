@@ -18,6 +18,8 @@
 */
 #pragma once
 #include "rend/TexCache.h"
+#include "research/qa_export_runtime.h"
+#include <cmath>
 #include <d3d11.h>
 #include <unordered_map>
 #include "windows/comptr.h"
@@ -67,9 +69,21 @@ private:
 class Samplers
 {
 public:
-	ComPtr<ID3D11SamplerState> getSampler(bool linear, bool clampU = true, bool clampV = true, bool flipU = false, bool flipV = false, bool punchThrough = false)
+	ComPtr<ID3D11SamplerState> getPolySampler(bool linear, TSP tsp, bool punchThrough)
+	{
+		// Bilinear TA draws sample one mip. In GPU packs honor their D adjust
+		// (4 = unity) instead of applying the display renderer's sharpening.
+		const bool bilinear = qa::headless() && config::RendererType == RenderType::DirectX11_OIT
+				&& tsp.FilterMode == 1;
+		return getSampler(linear, tsp.ClampU, tsp.ClampV, tsp.FlipU, tsp.FlipV, punchThrough,
+				bilinear ? int(tsp.MipMapD) : -1);
+	}
+
+	ComPtr<ID3D11SamplerState> getSampler(bool linear, bool clampU = true, bool clampV = true,
+			bool flipU = false, bool flipV = false, bool punchThrough = false, int mipD = -1)
 	{
 		int hash = (int)clampU | ((int)clampV << 1) | ((int)flipU << 2) | ((int)flipV << 3) | ((int)linear << 4) | ((int)punchThrough << 5);
+		hash |= (mipD + 1) << 6;
 		auto& sampler = samplers[hash];
 		if (!sampler)
 		{
@@ -77,7 +91,7 @@ public:
 			D3D11_SAMPLER_DESC desc{};
 			if (linear)
 			{
-				if (punchThrough)
+				if (punchThrough || mipD >= 0)
 					desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 				else if (config::AnisotropicFiltering > 1)
 					desc.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -93,7 +107,7 @@ public:
 			desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
 			desc.MaxAnisotropy = config::AnisotropicFiltering;
 			desc.MaxLOD = D3D11_FLOAT32_MAX;
-			desc.MipLODBias = -1.5f;
+			desc.MipLODBias = mipD < 0 ? -1.5f : mipD == 0 ? 0.f : std::log2(mipD * 0.25f);
 			createSampler(&desc, &sampler.get());
 		}
 		return sampler;

@@ -1,6 +1,7 @@
 # Dreamcast QA checkpoints and PVR passes
 
-The Windows headless helper uses the single-threaded interpreter and DX11 WARP.
+The Windows headless helper uses the single-threaded interpreter and DX11 WARP
+for machine-state runs. GPU packs use hardware DX11 per-pixel sorting.
 Supply the disc on every run, including when loading a checkpoint. Use a fresh
 export directory for each run. State files, dumps and output metadata can contain
 media data and local paths. Keep them private.
@@ -52,6 +53,28 @@ so audio can differ for sustained notes. Input can be reported from PADS or
 an external recording. Recorded commands are fixed. The CPU and main RAM
 streams are disabled for GPU replay. Tier 1 machine snapshots are unsupported.
 Use native Flycast checkpoints for CPU stepping.
+
+Snapshot replay requests a hardware DX11 adapter with feature level 11 or
+higher. Completed metadata reports `d3d11_oit_hidden`, the adapter name and
+OIT settings. Autosorted regions use per-pixel sorting and translucent
+modifier volumes. Presorted lists retain their recorded order. The helper
+allocates a 2 GiB fragment pool and accepts up to 256 layers per pixel.
+Overflow fails the export. Compare captures on the same GPU and driver
+when investigating small rasterization or filtering differences.
+
+OIT applies opaque shadows during shading. With pass dumps enabled, the
+helper also renders unshadowed opaque and punch-through lists into private
+targets when a volume list is present. The `modvol` image contains the
+shaded result and `translucent` includes the resolved transparent fragments.
+Isolated channels show individual draw inputs before volume resolution.
+
+The DX11 vertex shaders clamp 1/w to 1e18 before the depth divide, the same
+cap the port applies (`PVR_DEPTH_TOP`). Some HUD sprites carry 1/w near
+1.5e37 (Spawn). Above about 1e19 a hardware GPU drops the polygon, while
+WARP keeps it. Palette textures are always twiddled, so their TCW bit 26
+is a palette selector bit. `IsMipmapped()` ignores that bit for them, and
+mip-mapped PAL8 textures with an odd selector keep their mip chain
+(Vigilante 8 2nd Offense terrain).
 
 ### Isolated DX11 channels
 

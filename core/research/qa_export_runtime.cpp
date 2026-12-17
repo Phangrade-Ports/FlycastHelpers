@@ -13,6 +13,7 @@
 #include "research/aica_observation.h"
 #include "qa_export_cpu.h"
 #include "version.h"
+#include "wsi/context.h"
 #include "qa_export_overrides.h"
 #include "research_control.h"
 #include <atomic>
@@ -67,7 +68,7 @@ void meta(bool complete, uint64_t drops)
 {
 	json doc = {{"schema",QA_EXPORT_SCHEMA},{"complete",complete},{"dropped_events",drops},
 		{"helper_name","FlycastHelpers"},{"helper_git_sha",GIT_HASH},{"console","dreamcast_sh4"},
-		{"cpu_backend","interpreter"},{"gpu_backend","d3d11_warp_hidden"},
+		{"cpu_backend","interpreter"},{"gpu_backend",opt.snapshot.empty() ? "d3d11_warp_hidden" : "d3d11_oit_hidden"},
 		{"media",{{"path",settings.content.path},{"vfs_redirects",opt.vfs},{"game_id",settings.content.gameId},{"title",settings.content.title},
 			{"disc_header_sha256",research::sha256ToHex(research::sha256(&ip_meta,sizeof ip_meta))}}},
 		{"determinism",{{"rtc_seed",opt.seed},{"threaded_rendering",false},{"guest_clocked_audio",true}}},
@@ -79,6 +80,11 @@ void meta(bool complete, uint64_t drops)
 		{"snapshot_base_vblank",baseVblank},{"snapshot_tier",opt.snapshot.empty() ? 0 : 2},{"input_offset_vblank",opt.offset},
 		{"exports_enabled",opt.kinds},{"ram_pokes",opt.pokes},{"vblanks_simulated",vb},{"vblanks_digested",{firstDigest,lastDigest}},
 		{"vblanks_captured",captures},{"audio_total_frames",samples}};
+	if (complete && !opt.snapshot.empty()) {
+		doc["gpu_adapter"] = GraphicsContext::Instance()->getDriverName();
+		doc["oit"] = {{"layers",config::PerPixelLayers.get()},{"buffer_bytes",config::PixelBufferSize.get()},
+			{"modifier_volumes",config::ModifierVolumes.get()}};
+	}
 	std::ofstream out;
 	output(out,opt.dir / "meta.json");
 	out << doc.dump(2,' ',false,json::error_handler_t::replace) << '\n';
@@ -207,7 +213,18 @@ void configure(int& argc, char **argv)
 	for (auto key : {"rend.ThreadedRendering","Dynarec.Enabled","rend.vsync","FetchBoxart"})
 		config::setTransient("config",key,"no");
 	config::setTransient("config","aica.DSPEnabled","yes");
-	config::setTransient("config","pvr.rend",std::to_string(int(RenderType::DirectX11)));
+	const auto backend = opt.snapshot.empty() ? RenderType::DirectX11 : RenderType::DirectX11_OIT;
+	config::setTransient("config","pvr.rend",std::to_string(int(backend)));
+	if (!opt.snapshot.empty()) {
+		// Replay the captured TA lists at native resolution. The OIT shader
+		// supports 256 layers, requiring 1200 MiB at 640x480 (16 bytes/node).
+		for (auto key : {"rend.ModifierVolumes","rend.UseMipmaps","rend.Fog","rend.NativeDepthInterpolation"})
+			config::setTransient("config",key,"yes");
+		for (auto key : {"ta.skip","pvr.AutoSkipFrame","rend.TextureFiltering","rend.PerStripSorting"})
+			config::setTransient("config",key,"0");
+		config::setTransient("config","rend.Resolution","480");
+		config::setTransient("config","rend.PixelBufferSize",std::to_string(2_GB));
+	}
 	for (auto& p : replay.others)
 		if (p.player && p.player < 4 && p.connected)
 			config::setTransient("input","device" + std::to_string(p.player+1),"0");
@@ -341,6 +358,15 @@ int run()
 		"Expected a Dreamcast disc");
 	check(!config::ThreadedRendering && !config::DynarecEnabled && config::AudioBackend.get() == "null",
 		"Conflicting QA configuration");
+	if (!opt.snapshot.empty()) {
+		// Title profiles may impose smaller layer counts or route output
+		// through guest VRAM. GPU packs export the resolved target directly.
+		config::PerPixelLayers.override(256);
+		config::EmulateFramebuffer.override(false);
+		check(config::RendererType == RenderType::DirectX11_OIT && GraphicsContext::Instance()->hasPerPixel()
+				&& config::ModifierVolumes && config::PixelBufferSize.get() == int64_t(2_GB),
+				"GPU replay requires DX11 per-pixel sorting and modifier volumes");
+	}
 	if (!opt.loadState.empty()) stateFile(opt.loadState.u8string(),false);
 	if (opt.has("cpu") || opt.has("ram4k") || opt.has("audio")) output(digests,opt.dir / "vblank_digests.jsonl");
 	if (opt.has("ram4k")) { open(ram,"ram4k_pages.bin"); check(qa_ram_begin(ram.get(),1),"RAM header"); }
